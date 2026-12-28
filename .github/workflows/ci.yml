@@ -1,0 +1,170 @@
+name: ci-evidence
+on: [push, workflow_dispatch]
+permissions: {contents: read}
+concurrency:
+  group: ci-evidence-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  SERVICE_NAME: group-chat
+  APP_PORT: "3000"
+  HQ_PORT: "8080"
+  COMPOSE_SERVICES: "group-chat workspace-3d"
+  HEALTH_PATH: /health
+  MEMBERS_PATH: /api/members
+  GITLEAKS_VERSION: 8.18.4
+  GITLEAKS_SHA256: ba6dbb656933921c775ee5a2d1c13a91046e7952e9d919f9bac4cec61d628e7d
+  KEY_VARS: "MODEL_API_BASE MODEL_API_KEY MODEL_NAME MEMBER_CLAUDE_BASE MEMBER_CLAUDE_KEY MEMBER_CLAUDE_MODEL MEMBER_GPT_BASE MEMBER_GPT_KEY MEMBER_GPT_MODEL MEMBER_DEEPSEEK_BASE MEMBER_DEEPSEEK_KEY MEMBER_DEEPSEEK_MODEL MEMBER_DOUBAO_BASE MEMBER_DOUBAO_KEY MEMBER_DOUBAO_MODEL MEMBER_GEMINI_BASE MEMBER_GEMINI_KEY MEMBER_GEMINI_MODEL"
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - name: Preflight and HEAD binding
+        run: |
+          mkdir -p artifacts
+          case "$GITLEAKS_SHA256" in PLACEHOLDER*|"") echo "UNFILLED:GITLEAKS_SHA256" > artifacts/preflight.rc; exit 1;; esac
+          git rev-parse HEAD | tee artifacts/head.txt
+          git rev-list --all --count | tee artifacts/commit-count.txt
+          git log --all --oneline > artifacts/git-history.txt
+          git ls-files > artifacts/git-ls-files.txt
+          git status --porcelain > artifacts/git-status.txt
+          echo "nginx: NOT_TESTED (仓库仅 default.conf.example，CI 只起 group-chat、workspace-3d)" > artifacts/scope.txt
+          echo 0 > artifacts/preflight.rc
+      - name: Install gitleaks with SHA-256 verification
+        continue-on-error: true
+        run: |
+          set +e
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tgz
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_checksums.txt" -o /tmp/gitleaks.sha
+          sha256sum /tmp/gitleaks.sha | tee artifacts/gitleaks-checksums-file-sha.txt
+          grep "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" /tmp/gitleaks.sha | grep -q "^${GITLEAKS_SHA256} " \
+            && echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c - \
+            && sudo tar -xzf /tmp/gitleaks.tgz -C /usr/local/bin gitleaks \
+            && gitleaks version | tee artifacts/gitleaks-version.txt
+          echo $? > artifacts/gitleaks-install.rc
+          set -e
+      - name: Full-history scan (exec vs findings split)
+        continue-on-error: true
+        run: |
+          set +e
+          if command -v gitleaks >/dev/null; then
+            gitleaks detect --source . --log-opts="--all" --redact -v \
+              --report-format json --report-path artifacts/gitleaks-history.json \
+              > artifacts/gitleaks-history.log 2>&1
+            RC=$?
+          else RC=127; fi
+          if [ "$RC" = "0" ]; then EXEC=0; RISK=0; RESULT=CLEAN
+          elif [ "$RC" = "1" ]; then EXEC=0; RISK=1; RESULT=FINDINGS
+          else EXEC=1; RISK=1; RESULT=ERROR; fi
+          echo "$EXEC" > artifacts/gitleaks-exec.rc
+          echo "$RISK" > artifacts/gitleaks-risk.rc
+          {
+            echo "SCAN_TOOL: gitleaks $(gitleaks version 2>/dev/null || echo UNKNOWN)"
+            echo "SCAN_SCOPE: git --all commits=$(git rev-list --all --count)"
+            echo "COMMIT_HASH: $(git rev-parse HEAD)"
+            echo "SCAN_RESULT: $RESULT"
+            echo "REVIEWED_BY: PENDING_INDEPENDENT_REVIEW"
+            echo "SCAN_RAW_OUTPUT: artifacts/gitleaks-history.log; artifacts/gitleaks-history.json"
+            echo "GITLEAKS_SHA256: $GITLEAKS_SHA256"
+          } > artifacts/scan-fields.txt
+          set -e
+      - name: Run scripts/verify.sh (before Compose, clean runner)
+        continue-on-error: true
+        run: |
+          set +e
+          bash scripts/verify.sh > artifacts/verify.log 2>&1
+          echo $? > artifacts/verify.rc
+          sha256sum scripts/verify.sh > artifacts/verify-sha.txt
+          sha256sum artifacts/verify.log > artifacts/verify-log-sha.txt
+          grep -n "$(git rev-parse HEAD)" artifacts/verify.log > artifacts/verify-head-binding.txt 2>&1 || echo "HEAD_LINE_NOT_IN_VERIFY_LOG" >> artifacts/verify-head-binding.txt
+          set -e
+      - name: Compose config/up two services + health retry (chat + 3D)
+        continue-on-error: true
+        run: |
+          redact() { sed -E 's/((PASSWORD|PASS|TOKEN|SECRET|API_KEY|KEY|AUTH|EMAIL|DOMAIN|Authorization)[A-Za-z0-9_-]*[[:space:]]*[:=][[:space:]]*)[^[:space:],}]+/\1***REDACTED***/Ig; s/("(api[_-]?key|key|token|secret)"[[:space:]]*:[[:space:]]*")[^"]+/\1***REDACTED***/Ig'; }
+          set +e
+          docker compose config --services > artifacts/compose-services.txt 2>&1
+          echo $? > artifacts/compose-config.rc
+          docker compose up -d --build $COMPOSE_SERVICES > artifacts/compose-up.raw 2>&1
+          echo $? > artifacts/compose-up.rc
+          redact < artifacts/compose-up.raw > artifacts/compose-up.log; rm -f artifacts/compose-up.raw
+          CODE=000; HEALTH_RC=1
+          for i in $(seq 1 40); do
+            CODE=$(curl -sS -o artifacts/health-body.json -w '%{http_code}' "http://127.0.0.1:${APP_PORT}${HEALTH_PATH}" 2>/dev/null || true)
+            case "$CODE" in 2??) HEALTH_RC=0; break;; esac
+            sleep 3
+          done
+          echo "HEALTH_HTTP_CODE=$CODE" > artifacts/health.txt
+          echo "$HEALTH_RC" > artifacts/health.rc
+          CODE3D=000; HEALTH3D_RC=1
+          for i in $(seq 1 40); do
+            CODE3D=$(curl -sS -o artifacts/health-3d-body.html -w '%{http_code}' "http://127.0.0.1:${HQ_PORT}/" 2>/dev/null || true)
+            case "$CODE3D" in 2??) grep -qi 'three' artifacts/health-3d-body.html && { HEALTH3D_RC=0; break; };; esac
+            sleep 3
+          done
+          echo "HEALTH_3D_HTTP_CODE=$CODE3D" > artifacts/health-3d.txt
+          grep -oi 'three@[^"'"'"' ]*' artifacts/health-3d-body.html | head -1 >> artifacts/health-3d.txt || true
+          echo "$HEALTH3D_RC" > artifacts/health-3d.rc
+          docker compose logs --no-color --tail=500 2>&1 | redact > artifacts/compose-logs.log
+          set -e
+      - name: No-key demo assertion (no 503 promise in repo)
+        continue-on-error: true
+        run: |
+          set +e
+          printf 'services:\n  %s:\n    environment:\n' "$SERVICE_NAME" > artifacts/no-key.override.yml
+          for v in $KEY_VARS; do printf '      %s: ""\n' "$v" >> artifacts/no-key.override.yml; done
+          docker compose -f docker-compose.yml -f artifacts/no-key.override.yml up -d --force-recreate "$SERVICE_NAME" > artifacts/no-key-up.raw 2>&1; echo $? > artifacts/no-key-up.rc
+          sed -E 's/((TOKEN|SECRET|KEY|PASSWORD|AUTH)[A-Za-z0-9_-]*[[:space:]]*[:=][[:space:]]*)[^[:space:]]+/\1***REDACTED***/Ig' artifacts/no-key-up.raw > artifacts/no-key-up.log; rm -f artifacts/no-key-up.raw
+          CID=$(docker compose -f docker-compose.yml -f artifacts/no-key.override.yml ps -q "$SERVICE_NAME")
+          RUNNING=$(docker inspect -f '{{.State.Running}}' "$CID" 2>/dev/null)
+          echo "CONTAINER=$CID RUNNING=$RUNNING" > artifacts/no-key-container.txt
+          ENV_RC=0
+          [ "$RUNNING" = "true" ] || ENV_RC=1
+          for v in $KEY_VARS; do
+            VAL=$(docker compose -f docker-compose.yml -f artifacts/no-key.override.yml exec -T "$SERVICE_NAME" printenv "$v" 2>/dev/null)
+            ERC=$?
+            if [ "$ERC" != "0" ]; then echo "$v=EXEC_FAIL rc=$ERC" >> artifacts/no-key-env.log; ENV_RC=1
+            elif [ -z "$VAL" ]; then echo "$v=EMPTY rc=0" >> artifacts/no-key-env.log
+            else echo "$v=NON_EMPTY rc=0" >> artifacts/no-key-env.log; ENV_RC=1; fi
+          done
+          echo "$ENV_RC" > artifacts/no-key-env.rc
+          OK=1
+          for i in $(seq 1 20); do
+            curl -fsS "http://127.0.0.1:${APP_PORT}${HEALTH_PATH}" -o artifacts/no-key-health.json 2>/dev/null && { OK=0; break; }
+            sleep 2
+          done
+          curl -sS "http://127.0.0.1:${APP_PORT}${MEMBERS_PATH}" -o artifacts/no-key-members.json
+          node -e '
+            const fs=require("fs");
+            const d=JSON.parse(fs.readFileSync("artifacts/no-key-members.json","utf8"));
+            const arr=d && Array.isArray(d.members) ? d.members : null;
+            if(!arr||!arr.length){console.log("MEMBERS_STRUCTURE_FAIL expected {members:[...]}");process.exit(2);}
+            const bad=arr.filter(m=>!m || m.status!=="demo");
+            console.log("MEMBERS="+arr.length+" NON_DEMO="+bad.length+" STATUSES="+arr.map(m=>m.status).join(","));
+            process.exit(bad.length?1:0);
+          ' > artifacts/no-key-members-verdict.txt 2>&1
+          MEM_RC=$?
+          echo "NO_KEY_BEHAVIOR: 仓库无503/model_not_configured承诺；按空Key启动后 health 可达且成员 status=demo 断言" > artifacts/no-key-verdict.txt
+          echo "HEALTH_OK=$OK" >> artifacts/no-key-verdict.txt
+          { [ "$OK" = 0 ] && [ "$MEM_RC" = 0 ]; } && echo 0 > artifacts/no-key.rc || echo 1 > artifacts/no-key.rc
+          set -e
+      - name: Fixed gate (missing rc = FAIL)
+        if: always()
+        run: |
+          fail=0
+          for f in preflight.rc gitleaks-install.rc gitleaks-exec.rc gitleaks-risk.rc verify.rc compose-config.rc compose-up.rc health.rc health-3d.rc no-key-up.rc no-key-env.rc no-key.rc; do
+            [ -f "artifacts/$f" ] || { echo "MISSING:$f"; fail=1; continue; }
+            rc=$(cat "artifacts/$f"); echo "$f=$rc"; [ "$rc" = "0" ] || fail=1
+          done
+          exit $fail
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-evidence-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
+      - name: Compose down
+        if: always()
+        run: docker compose down || true
