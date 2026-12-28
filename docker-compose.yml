@@ -10,10 +10,29 @@ services:
     environment:
       PORT: "3000"
       HOST_NAME: "${HOST_NAME:-Muse}"
-      MEMBERS: "${MEMBERS:-GPT,DeepSeek,Doubao,Gemini,Qwen}"
+      MEMBERS: "${MEMBERS:-GPT,DeepSeek,Doubao,Gemini}"
       MODEL_API_BASE: "${MODEL_API_BASE:-}"
       MODEL_API_KEY: "${MODEL_API_KEY:-}"
       MODEL_NAME: "${MODEL_NAME:-}"
+      # 每位成员可单独指向不同网关/模型（留空回退上面的通用配置）
+      MEMBER_CLAUDE_BASE: "${MEMBER_CLAUDE_BASE:-}"
+      MEMBER_CLAUDE_KEY: "${MEMBER_CLAUDE_KEY:-}"
+      MEMBER_CLAUDE_MODEL: "${MEMBER_CLAUDE_MODEL:-}"
+      MEMBER_GPT_BASE: "${MEMBER_GPT_BASE:-}"
+      MEMBER_GPT_KEY: "${MEMBER_GPT_KEY:-}"
+      MEMBER_GPT_MODEL: "${MEMBER_GPT_MODEL:-}"
+      MEMBER_DEEPSEEK_BASE: "${MEMBER_DEEPSEEK_BASE:-}"
+      MEMBER_DEEPSEEK_KEY: "${MEMBER_DEEPSEEK_KEY:-}"
+      MEMBER_DEEPSEEK_MODEL: "${MEMBER_DEEPSEEK_MODEL:-}"
+      MEMBER_DOUBAO_BASE: "${MEMBER_DOUBAO_BASE:-}"
+      MEMBER_DOUBAO_KEY: "${MEMBER_DOUBAO_KEY:-}"
+      MEMBER_DOUBAO_MODEL: "${MEMBER_DOUBAO_MODEL:-}"
+      MEMBER_GEMINI_BASE: "${MEMBER_GEMINI_BASE:-}"
+      MEMBER_GEMINI_KEY: "${MEMBER_GEMINI_KEY:-}"
+      MEMBER_GEMINI_MODEL: "${MEMBER_GEMINI_MODEL:-}"
+      DATA_FILE: "/app/data/chat.json"
+    volumes:
+      - group-chat-data:/app/data
     ports:
       - "127.0.0.1:${GROUP_CHAT_PORT:-3000}:3000"
     # 如需访问宿主机上只绑 127.0.0.1 的本地模型网关，取消下一行注释，
@@ -44,3 +63,6 @@ services:
       - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
       # TLS 证书目录（自行签发，如 certbot；勿把私钥提交仓库）
       - ./nginx/certs:/etc/nginx/certs:ro
+
+volumes:
+  group-chat-data:

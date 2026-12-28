@@ -3,59 +3,333 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AI 工作群（最小示例）</title>
+<title>AI 工作群</title>
 <style>
-  body { font-family: system-ui, sans-serif; margin: 0; background: #10131a; color: #e8eaf0; }
-  header { padding: 12px 16px; border-bottom: 1px solid #262c3a; }
-  header small { color: #9aa3b5; }
-  #log { padding: 16px; display: flex; flex-direction: column; gap: 10px; max-width: 820px; margin: 0 auto; }
-  .msg { background: #1a1f2b; border: 1px solid #262c3a; border-radius: 10px; padding: 10px 12px; white-space: pre-wrap; }
-  .msg b { color: #7cc4ff; }
-  .msg.user b { color: #ffd479; }
-  .msg.system { color: #ff9d9d; }
-  form { display: flex; gap: 8px; padding: 12px 16px; max-width: 820px; margin: 0 auto; }
-  input { flex: 1; padding: 10px; border-radius: 8px; border: 1px solid #262c3a; background: #1a1f2b; color: inherit; }
-  button { padding: 10px 18px; border-radius: 8px; border: 0; background: #2f6fed; color: #fff; cursor: pointer; }
-  #typing { text-align: center; color: #9aa3b5; min-height: 1.2em; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         background:#ffffff; color:#1a1d26; height:100dvh; display:flex; }
+  #sidebar { width:280px; border-right:1px solid #e6e8ef; display:flex; flex-direction:column; background:#fbfbfc; }
+  #sidebar h1 { font-size:17px; margin:16px 16px 4px; }
+  #sidebar .sub { font-size:12px; color:#8a90a3; margin:0 16px 12px; }
+  #members { padding:0 12px 10px; display:flex; flex-wrap:wrap; gap:6px; }
+  .chip { display:inline-flex; align-items:center; gap:5px; font-size:12px; padding:3px 9px;
+          border:1px solid #e6e8ef; border-radius:999px; background:#fff; cursor:pointer; }
+  .dot { width:8px; height:8px; border-radius:50%; background:#c9cedb; }
+  .dot.on { background:#22c55e; } .dot.demo { background:#f59e0b; }
+  #discussions { flex:1; overflow-y:auto; padding:4px 8px; }
+  .disc { padding:10px; border-radius:10px; cursor:pointer; }
+  .disc:hover { background:#f1f2f7; } .disc.active { background:#eef0ff; }
+  .disc .t { font-size:14px; font-weight:600; }
+  .disc .m { font-size:12px; color:#8a90a3; margin-top:2px; }
+  #newBtn { margin:10px; padding:10px; border:0; border-radius:10px; background:#7c5cff; color:#fff;
+            font-size:14px; cursor:pointer; }
+  #main { flex:1; display:flex; flex-direction:column; min-width:0; background:#ffffff; }
+  #topbar { padding:12px 16px; border-bottom:1px solid #e6e8ef; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  #topbar .title { font-weight:700; font-size:16px; }
+  #advanceState { font-size:12px; color:#6b7280; }
+  #topbar button { font-size:12px; padding:5px 10px; border:1px solid #e6e8ef; background:#fff;
+                   border-radius:999px; cursor:pointer; }
+  #messages { flex:1; overflow-y:auto; padding:16px; background:#ffffff; }
+  #loadEarlier { display:block; margin:0 auto 12px; font-size:12px; padding:5px 14px;
+                 border:1px solid #e6e8ef; background:#fff; border-radius:999px; cursor:pointer; }
+  .row { display:flex; gap:8px; margin:10px 0; align-items:flex-start; }
+  .row.me { flex-direction:row-reverse; }
+  .avatar { width:34px; height:34px; border-radius:50%; flex:none; display:flex; align-items:center;
+            justify-content:center; color:#fff; font-size:15px; }
+  .bubble-wrap { max-width:min(72%, 720px); }
+  .meta { font-size:12px; color:#8a90a3; margin:0 2px 3px; }
+  .row.me .meta { text-align:right; }
+  .bubble { background:#f3f4f8; border-radius:14px; padding:9px 12px; font-size:14px; line-height:1.65;
+            white-space:pre-wrap; word-break:break-word; }
+  .row.me .bubble { background:#7c5cff; color:#fff; }
+  .row.system .bubble { background:#fff7e6; border:1px solid #ffe1a8; color:#7a5a00; font-size:13px; }
+  .quote { font-size:12px; opacity:.75; border-left:3px solid #c9cedb; padding-left:8px; margin-bottom:6px; }
+  .actions { font-size:12px; color:#8a90a3; margin-top:3px; }
+  .actions a { color:#8a90a3; cursor:pointer; text-decoration:none; }
+  .actions a:hover { color:#7c5cff; }
+  #typing { min-height:20px; font-size:12px; color:#8a90a3; padding:0 16px; }
+  #quoteBar { display:none; margin:0 16px; padding:7px 10px; background:#f3f4f8; border-radius:8px;
+              font-size:12px; color:#555b6e; }
+  #quoteBar a { float:right; cursor:pointer; color:#8a90a3; }
+  #composer { display:flex; gap:8px; padding:12px 16px 16px; position:relative; }
+  #input { flex:1; resize:none; border:1px solid #dfe2ec; border-radius:12px; padding:10px 12px;
+           font-size:14px; line-height:1.5; font-family:inherit; max-height:140px; }
+  #input:focus { outline:2px solid #c9bfff; border-color:#7c5cff; }
+  #sendBtn { padding:0 20px; border:0; border-radius:12px; background:#7c5cff; color:#fff;
+             font-size:14px; cursor:pointer; }
+  #mentionMenu { position:absolute; left:16px; bottom:76px; background:#fff; border:1px solid #e6e8ef;
+                 border-radius:12px; box-shadow:0 8px 28px rgba(20,24,40,.14); padding:6px; display:none; z-index:5; }
+  #mentionMenu div { padding:7px 12px; border-radius:8px; font-size:14px; cursor:pointer; }
+  #mentionMenu div:hover, #mentionMenu div.sel { background:#eef0ff; }
+  #newDialog { display:none; position:fixed; inset:0; background:rgba(20,24,40,.4);
+               align-items:center; justify-content:center; z-index:10; }
+  #newDialog .card { background:#fff; border-radius:16px; padding:20px; width:min(440px, 92vw); }
+  #newDialog input, #newDialog textarea { width:100%; margin:6px 0 12px; padding:9px 11px;
+    border:1px solid #dfe2ec; border-radius:10px; font-family:inherit; font-size:14px; }
+  #newDialog button { padding:9px 18px; border-radius:10px; border:0; cursor:pointer; }
+  @media (max-width: 720px) {
+    #sidebar { display:none; } .bubble-wrap { max-width:84%; }
+  }
 </style>
 </head>
 <body>
-<header><strong>AI 工作群</strong> <small>最小示例：不 @ 任何人默认群主回复；@成员名 只请他发言。每位成员发言前都看到完整记录原话。</small></header>
-<div id="log"></div>
-<div id="typing"></div>
-<form id="form">
-  <input id="input" placeholder="说点什么，或 @DeepSeek 点名…" autocomplete="off">
-  <button type="submit">发送</button>
-</form>
+<aside id="sidebar">
+  <h1>AI 工作群</h1>
+  <p class="sub">不 @ 只有群主回 · @谁谁回 · @所有人依次发言</p>
+  <div id="members"></div>
+  <div id="discussions"></div>
+  <button id="newBtn">＋ 新建议题</button>
+</aside>
+<main id="main">
+  <div id="topbar">
+    <span class="title" id="discTitle">加载中…</span>
+    <span id="advanceState"></span>
+    <button id="advanceToggle">自动推进：开</button>
+    <button id="runNow">立即推进一轮</button>
+  </div>
+  <div id="messages"><button id="loadEarlier" style="display:none">加载更早消息</button></div>
+  <div id="typing"></div>
+  <div id="quoteBar"><span id="quoteText"></span><a id="quoteCancel">✕ 取消引用</a></div>
+  <div id="composer">
+    <div id="mentionMenu"></div>
+    <textarea id="input" rows="2" placeholder="说点什么… 回车发送，Shift+回车换行，@ 点名成员"></textarea>
+    <button id="sendBtn">发送</button>
+  </div>
+</main>
+<div id="newDialog"><div class="card">
+  <h3 style="margin:0 0 8px">新建议题</h3>
+  <label>标题<input id="ndTitle" placeholder="例如：把项目开源到 GitHub"></label>
+  <label>老板原话 / 背景<textarea id="ndBrief" rows="3"></textarea></label>
+  <label>目标（自动推进以此为准）<input id="ndGoal" placeholder="例如：仓库可下载运行并通过 verify"></label>
+  <div style="text-align:right">
+    <button id="ndCancel" style="background:#f1f2f7">取消</button>
+    <button id="ndCreate" style="background:#7c5cff;color:#fff">创建并拆解</button>
+  </div>
+</div></div>
+
 <script>
-  const log = document.getElementById('log');
-  const typing = document.getElementById('typing');
-  function render(m) {
-    const div = document.createElement('div');
-    div.className = 'msg ' + m.role;
-    const b = document.createElement('b');
-    b.textContent = m.author + '：';
-    div.appendChild(b);
-    div.appendChild(document.createTextNode(m.text));
-    log.appendChild(div);
-    window.scrollTo(0, document.body.scrollHeight);
+'use strict';
+/* 输入与列表解耦：打字只改 textarea 自身；新消息只增量 append 节点，
+   长议题首屏只渲染最近 80 条，向上翻页用 beforeId 增量加载，避免卡顿。 */
+const $ = (id) => document.getElementById(id);
+let members = [], discussions = [], currentId = null;
+let rendered = new Map(); // messageId -> element
+let oldestId = null, newestId = 0, quoteId = null, quoteText = '';
+const memberByName = (n) => members.find((m) => m.name === n);
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  if (!res.ok) throw new Error(path + ' HTTP ' + res.status);
+  return res.json();
+}
+function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+
+async function loadMembers() {
+  const data = await api('/api/members');
+  members = data.members;
+  $('members').innerHTML = members.map((m) =>
+    `<span class="chip" data-name="${esc(m.name)}" title="${esc(m.role)} · ${m.status === 'configured' ? esc(m.model || '') : '演示模式'}">
+       <span class="dot ${m.status === 'configured' ? 'on' : 'demo'}"></span>${esc(m.emoji)} ${esc(m.name)}${m.isHost ? '（群主）' : ''}
+     </span>`).join('') +
+    '<span class="chip" data-name="所有人">📣 @所有人</span>';
+  document.querySelectorAll('#members .chip').forEach((el) => {
+    el.onclick = () => { insertMention(el.dataset.name); };
+  });
+}
+async function loadDiscussions() {
+  const data = await api('/api/discussions');
+  discussions = data.discussions;
+  $('discussions').innerHTML = discussions.map((d) =>
+    `<div class="disc ${d.id === currentId ? 'active' : ''}" data-id="${d.id}">
+       <div class="t">${esc(d.title)}</div>
+       <div class="m">${d.messageCount} 条 · 自动推进${d.autoAdvance.enabled ? (d.autoAdvance.paused ? '已暂停（无证据）' : '中 · 第' + d.autoAdvance.round + '轮') : '关'}</div>
+     </div>`).join('');
+  document.querySelectorAll('.disc').forEach((el) => {
+    el.onclick = () => selectDiscussion(Number(el.dataset.id));
+  });
+  const cur = discussions.find((d) => d.id === currentId);
+  if (cur) {
+    $('discTitle').textContent = cur.title;
+    const aa = cur.autoAdvance;
+    $('advanceState').textContent = aa.enabled
+      ? (aa.paused ? '⏸ 自动推进已暂停（连续无实物证据）' : `🔄 自动推进中 · 第 ${aa.round}/${aa.maxRounds} 轮 · 发言须带实物证据`)
+      : '自动推进已关闭';
+    $('advanceToggle').textContent = '自动推进：' + (aa.enabled ? '开' : '关');
   }
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  // 经 Nginx 反代时 /ws 与页面同源；直连 3000 时同样成立。
-  const ws = new WebSocket(proto + '//' + location.host + '/ws');
+}
+function messageNode(m) {
+  const meta = memberByName(m.author) || { color: '#9aa1b5', emoji: m.role === 'system' ? '⚙️' : '👤' };
+  const row = document.createElement('div');
+  row.className = 'row' + (m.role === 'user' ? ' me' : m.role === 'system' ? ' system' : '');
+  const quote = m.quoteId && rendered.get(m.quoteId)
+    ? `<div class="quote">${esc(rendered.get(m.quoteId).dataset.plain || '')}</div>` : '';
+  row.innerHTML =
+    `<div class="avatar" style="background:${m.role === 'user' ? '#7c5cff' : meta.color}">${m.role === 'user' ? '👑' : esc(meta.emoji)}</div>
+     <div class="bubble-wrap">
+       <div class="meta">${esc(m.author)} · ${new Date(m.ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</div>
+       <div class="bubble">${quote}${esc(m.text)}</div>
+       <div class="actions"><a data-quote="${m.id}">引用回复</a></div>
+     </div>`;
+  row.dataset.plain = (m.author + '：' + m.text).slice(0, 120);
+  row.querySelector('[data-quote]').onclick = () => setQuote(m);
+  return row;
+}
+function appendMessages(list, prepend) {
+  const box = $('messages');
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 160;
+  for (const m of list) {
+    if (rendered.has(m.id)) continue;
+    const node = messageNode(m);
+    rendered.set(m.id, node);
+    if (prepend) box.insertBefore(node, box.children[1] || null);
+    else box.appendChild(node);
+    if (oldestId === null || m.id < oldestId) oldestId = m.id;
+    if (m.id > newestId) newestId = m.id;
+  }
+  if (!prepend && nearBottom) box.scrollTop = box.scrollHeight;
+}
+async function selectDiscussion(id) {
+  currentId = id; rendered = new Map(); oldestId = null; newestId = 0;
+  $('messages').innerHTML = '<button id="loadEarlier" style="display:none">加载更早消息</button>';
+  $('loadEarlier').onclick = loadEarlier;
+  const data = await api(`/api/discussions/${id}/messages?limit=80`);
+  appendMessages(data.messages);
+  $('loadEarlier').style.display = data.messageCount > data.messages.length ? 'block' : 'none';
+  $('messages').scrollTop = $('messages').scrollHeight;
+  await loadDiscussions();
+}
+async function loadEarlier() {
+  if (!oldestId) return;
+  const data = await api(`/api/discussions/${currentId}/messages?beforeId=${oldestId}&limit=80`);
+  const box = $('messages'); const prevHeight = box.scrollHeight;
+  appendMessages([...data.messages].reverse(), true);
+  box.scrollTop += box.scrollHeight - prevHeight;
+  if (!data.messages.length) $('loadEarlier').style.display = 'none';
+}
+function setQuote(m) {
+  quoteId = m.id; quoteText = (m.author + '：' + m.text).slice(0, 80);
+  $('quoteText').textContent = '引用 ' + quoteText;
+  $('quoteBar').style.display = 'block';
+  $('input').focus();
+}
+$('quoteCancel').onclick = () => { quoteId = null; $('quoteBar').style.display = 'none'; };
+
+function insertMention(name) {
+  const input = $('input');
+  input.value = (input.value ? input.value.replace(/\s*$/, ' ') : '') + '@' + name + ' ';
+  input.focus();
+}
+/* @ 下拉：输入 @ 后弹出成员列表，方向键/回车/点击选择 */
+let mentionSel = 0;
+function mentionCandidates() {
+  const v = $('input').value;
+  const m = v.match(/@([^\s@]*)$/);
+  if (!m) return null;
+  const names = [...members.map((x) => x.name), '所有人'];
+  return names.filter((n) => n.toLowerCase().startsWith(m[1].toLowerCase()));
+}
+function renderMentionMenu() {
+  const cands = mentionCandidates();
+  const menu = $('mentionMenu');
+  if (!cands || !cands.length) { menu.style.display = 'none'; return; }
+  mentionSel = Math.min(mentionSel, cands.length - 1);
+  menu.innerHTML = cands.map((n, i) => `<div data-name="${esc(n)}" class="${i === mentionSel ? 'sel' : ''}">@${esc(n)}</div>`).join('');
+  menu.style.display = 'block';
+  menu.querySelectorAll('div').forEach((el) => {
+    el.onmousedown = (e) => { e.preventDefault(); pickMention(el.dataset.name); };
+  });
+}
+function pickMention(name) {
+  const input = $('input');
+  input.value = input.value.replace(/@[^\s@]*$/, '@' + name + ' ');
+  $('mentionMenu').style.display = 'none';
+  input.focus();
+}
+$('input').addEventListener('input', () => { mentionSel = 0; renderMentionMenu(); });
+$('input').addEventListener('keydown', (e) => {
+  const menuOpen = $('mentionMenu').style.display === 'block';
+  if (menuOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+    e.preventDefault();
+    const cands = mentionCandidates() || [];
+    mentionSel = (mentionSel + (e.key === 'ArrowDown' ? 1 : -1) + cands.length) % cands.length;
+    renderMentionMenu(); return;
+  }
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    if (menuOpen) { const c = mentionCandidates(); if (c && c.length) { pickMention(c[mentionSel]); return; } }
+    send();
+  }
+});
+let ws = null;
+function connectWs() {
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   ws.onmessage = (ev) => {
     const data = JSON.parse(ev.data);
-    if (data.type === 'history') data.messages.forEach(render);
-    if (data.type === 'message') { typing.textContent = ''; render(data.message); }
-    if (data.type === 'typing') typing.textContent = data.member + ' 正在发言…';
+    if (data.type === 'message' && data.message.discussionId === currentId) {
+      appendMessages([data.message]);
+    } else if (data.type === 'typing' && data.discussionId === currentId) {
+      $('typing').textContent = data.member + ' 正在发言…';
+    } else if (data.type === 'typing-done') {
+      $('typing').textContent = '';
+    } else if (data.type === 'discussion') {
+      loadDiscussions();
+    }
   };
-  document.getElementById('form').addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    const input = document.getElementById('input');
-    if (!input.value.trim()) return;
-    ws.send(JSON.stringify({ type: 'say', author: '老板', text: input.value.trim() }));
-    input.value = '';
+  ws.onclose = () => setTimeout(connectWs, 3000);
+}
+async function send() {
+  const input = $('input');
+  const text = input.value.trim();
+  if (!text || !currentId) return;
+  input.value = ''; $('mentionMenu').style.display = 'none';
+  const payload = { type: 'say', discussionId: currentId, author: '老板', text, quoteId };
+  quoteId = null; $('quoteBar').style.display = 'none';
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify(payload));
+  else await api(`/api/discussions/${currentId}/messages`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
   });
+  input.focus();
+}
+$('sendBtn').onclick = send;
+$('advanceToggle').onclick = async () => {
+  const cur = discussions.find((d) => d.id === currentId);
+  await api(`/api/discussions/${currentId}/auto-advance`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled: !(cur && cur.autoAdvance.enabled), resume: true }),
+  });
+  loadDiscussions();
+};
+$('runNow').onclick = async () => {
+  $('runNow').textContent = '推进中…';
+  try { await api(`/api/discussions/${currentId}/run`, { method: 'POST' }); }
+  finally { $('runNow').textContent = '立即推进一轮'; loadDiscussions(); }
+};
+$('newBtn').onclick = () => { $('newDialog').style.display = 'flex'; };
+$('ndCancel').onclick = () => { $('newDialog').style.display = 'none'; };
+$('ndCreate').onclick = async () => {
+  const data = await api('/api/discussions', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: $('ndTitle').value, brief: $('ndBrief').value, goal: $('ndGoal').value }),
+  });
+  $('newDialog').style.display = 'none';
+  await loadDiscussions();
+  selectDiscussion(data.discussion.id);
+};
+/* 增量轮询兜底（WS 断线时）：只拉 afterId 之后的新消息，不全量重拉 */
+setInterval(async () => {
+  if (!currentId || document.hidden) return;
+  if (ws && ws.readyState === 1) return;
+  const data = await api(`/api/discussions/${currentId}/messages?afterId=${newestId}`);
+  if (data.messages.length) appendMessages(data.messages);
+}, 5000);
+
+(async () => {
+  await loadMembers();
+  await loadDiscussions();
+  if (discussions.length) await selectDiscussion(discussions[discussions.length - 1].id);
+  connectWs();
+})();
 </script>
 </body>
 </html>

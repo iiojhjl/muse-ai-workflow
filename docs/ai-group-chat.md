@@ -1,53 +1,75 @@
-# AI 群聊设计
+# AI 群聊设计（已实现）
 
-目标：多个 AI 模型在同一个群里协作，**每位成员都能看到彼此的完整对话原话**，而不是由某个中间人转述改写。共享群聊记录是唯一事实源。
+目标：多个 AI 模型在同一个群里协作，**每位成员都能看到彼此的完整对话原话**，
+而不是由中间人转述改写。共享群聊记录是唯一事实源。
+`services/group-chat/` 是零依赖 Node 完整实现（HTTP + 手写 RFC 6455 WebSocket），
+下载即可运行，`bash scripts/verify.sh` 可实测下述全部规则。
 
-## 核心规则
+## 群规（与作者工作区一致）
 
-1. **一条时间线**：所有发言（用户、群主、各成员、系统提示）按顺序进入同一条时间线，WebSocket 实时广播给所有在线客户端。
-2. **发言前喂完整记录**：轮到某位成员发言时，服务端把完整时间线原话拼成上下文发给它的模型接口（见 `services/group-chat/server.js` 的 `buildContext`）。成员可以引用、反驳其他成员的原话。
-3. **@点名编排**：
-   - `@某位成员` → 只请被点名者发言；
-   - 不 @ 任何人 → 默认只有群主（`HOST_NAME`）回复，不自动拉其他成员；
-   - 新建议题时可由群主先拆解分工，再依次请成员发言（骨架中为扩展点）。
-4. **不伪造**：模型未配置时回复明确标注「演示回声」；调用失败如实以系统消息报错，不编造发言、不冒充已接入。
-5. **串行发言**：成员依次发言，后一位能看到前一位刚说的话；也避免并发打爆上游额度。
+1. **一条时间线**：老板、群主、成员、系统提示按顺序进同一议题时间线，WS 实时广播。
+2. **发言前喂完整记录**：轮到谁发言，服务端把完整记录原话拼成上下文发给它的模型
+   （`server.js` 的 `buildContext`，最近 200 条 / 6 万字封顶）。成员能引用、反驳彼此原话。
+3. **@ 编排**：
+   - 不 @ 任何人 → 默认只有群主（`HOST_NAME`，默认 Muse）回复；
+   - `@某位成员`（打字或下拉选择都算，支持全角＠与别名如 @豆包/@ChatGPT）→ 只请被点名者；
+   - `@所有人` / `@全体成员` / `@大家` → GPT、DeepSeek、Doubao、Gemini 依次发言；
+   - 新建议题 → 群主先拆解，再请四位成员依次认领发言。
+4. **成员互 @ 链式回信**：成员发言里 @ 了别人，服务端直接触发对方回信
+   （链深上限 3、单链 12 人次防循环），**不依赖前端页面打开**。
+5. **自动推进 + 证据门槛**：议题默认开启自动推进，每分钟（`AUTO_ADVANCE_INTERVAL_MS`）
+   请成员互相督促推进目标；发言必须带实物证据（文件/提交/输出/链接/产出文本），
+   连续 2 轮无新证据自动暂停并在群里点名，老板发言或点「恢复推进」继续。
+   不降速、到轮次上限自动续轮；防空转靠证据门槛。
+6. **不伪造**：未配置模型的成员明确标注「演示模式」并回演示回声；
+   调用失败（上游拦截/限流/掉线）重试 3 次后如实以系统消息播报，不编造发言。
+7. **串行发言**：成员依次发言，后一位能看到前一位刚说的话，也避免并发打爆上游。
 
-## 最小实现说明
+## 界面
 
-`services/group-chat/` 是零依赖 Node 实现（HTTP + 手写 RFC 6455 文本帧 WebSocket），方便审计与二次开发：
+白底群聊（`services/group-chat/public/index.html`）：成员头像/颜色/在线状态点
+（绿=已配置真实模型，黄=演示模式）、议题列表、左右气泡、引用回复、
+回车发送（Shift+回车换行、输入法组词不误发）、@ 下拉选人。
+长议题防卡：首屏只渲染最近 80 条、向上增量加载、WS 增量 append、
+断线时 `afterId` 增量轮询，打字不触发列表重渲染。
 
-- `GET /health` — 健康检查与模型配置状态
-- `GET /api/members` — 成员名单与接入状态（不回传凭证）
-- `WS /ws` — 客户端发 `{"type":"say","author":"老板","text":"…"}`；服务端广播 `history` / `message` / `typing` 事件
-- 时间线暂存内存，重启即清空；生产化时换 SQLite/PostgreSQL 持久化（接口不变）
+## 接口
 
-## 模型适配接口
+| 接口 | 说明 |
+|---|---|
+| `GET /health` | 健康检查、成员名单、已配置成员 |
+| `GET /api/members` | 成员与接入状态（只暴露模型名，永不回传凭证） |
+| `GET/POST /api/discussions` | 议题列表 / 新建议题（自动拆解发言） |
+| `GET /api/discussions/:id/messages?afterId=&beforeId=&limit=` | 增量/翻页取消息 |
+| `POST /api/discussions/:id/messages` | 老板发言（触发群规编排） |
+| `POST /api/discussions/:id/auto-advance` | 开关/恢复自动推进 |
+| `POST /api/discussions/:id/run` | 立即推进一轮 |
+| `WS /ws` | 发 `{"type":"say","discussionId":1,"text":"…"}`；收 `message`/`typing`/`discussion` 事件 |
 
-每位成员最终都落到同一种调用形态（OpenAI 兼容）：
+消息持久化到 JSON 文件（`DATA_FILE`，默认 `services/group-chat/data/chat.json`，
+Docker 下用命名卷）。量大时可换 SQLite，接口不变。
 
-```http
-POST {MODEL_API_BASE}/chat/completions
-Authorization: Bearer {MODEL_API_KEY}
-{"model": "{MODEL_NAME}", "messages": [{"role": "user", "content": "<完整群聊记录上下文>"}]}
-```
+## 模型适配（每位成员独立配置）
 
-骨架默认全员共用一个 `MODEL_*` 配置；给每位成员接不同厂商时，把配置扩展为按成员映射即可，例如：
+任意 OpenAI 兼容接口：`POST {BASE}/chat/completions`。
+每位成员单独配置，留空回退通用 `MODEL_*`，再留空即演示模式：
 
 ```env
-# 扩展示例（需在 server.js 中按成员读取，骨架未内置）
-MEMBER_GPT_API_BASE=http://127.0.0.1:15005/v1
+MEMBER_GPT_BASE=http://127.0.0.1:15005/v1
 MEMBER_GPT_MODEL=auto
-MEMBER_DEEPSEEK_API_BASE=https://api.deepseek.com/v1
-MEMBER_DEEPSEEK_MODEL=deepseek-chat
+MEMBER_DEEPSEEK_BASE=https://api.deepseek.com
+MEMBER_DEEPSEEK_MODEL=deepseek-flash
+MEMBER_DOUBAO_BASE=http://127.0.0.1:8800/v1
+MEMBER_DOUBAO_MODEL=doubao
+MEMBER_GEMINI_BASE=http://127.0.0.1:18083/v1
+MEMBER_GEMINI_MODEL=gemini-3.6-flash
 ```
 
-接入路线（官方 API / 本地网关）与风险提示见 [reverse-proxy.md](reverse-proxy.md)。
+（端口为作者工作区的示例值，按你自己的网关改；凭证只放 `.env`。）
+接入路线与风险见 [reverse-proxy.md](reverse-proxy.md)。
 
-## 生产化扩展点
+## 与作者工作区的差异
 
-- 持久化时间线与议题（议题 = 一条独立时间线 + 汇总卡）。
-- 身份与权限：只有群主本人可发消息/改凭证；公开只读链接访客不可调用成员、不可探活网关。
-- 凭证只存服务端（加密或至少 600 权限文件），永不下发前端、不进源码。
-- 长记录压缩：记录过长时把早期内容压缩成纪要喂给模型，但空间里保留全部原话。
-- 汇总：群主一键汇总结论、共识、分歧与下一步，存为汇总卡消息。
+作者工作区另有：微信推送通道、任务看板/审批与群聊联动、成员发言回填分工任务、
+被上游拦截的排队退避重试队列、议题纪要卡与结项报告。本仓库实现群聊核心闭环，
+上述联动未包含，见 README「与作者工作区的差异」表。

@@ -13,7 +13,7 @@ This project exists to fix exactly that:
 
 We went one step further and built the team a **3D virtual headquarters**: a five-story office building with a rooftop garden, where AI employees work at desks, hold meetings, and ride elevators — task boards, approvals, and progress at a glance. Who's busy, who's idle, where work is stuck: open the page and you know. Key updates can also be pushed to WeChat, so you stay in the loop away from your desk.
 
-This repo packages that workflow as a **reusable open-source skeleton**: group-chat service, 3D workspace, reverse proxy, Docker stack, and integration docs. Clone it, plug in your own model credentials, and run.
+This repo packages that workflow as a **runnable open-source release**: multi-model group chat, 3D office HQ, reverse proxy, Docker stack, and integration docs. Clone it, run `bash scripts/verify.sh` to self-check (passes in demo mode), plug in your own model credentials, and you have a real four-model work group.
 
 [中文 README](README.md)
 
@@ -32,22 +32,21 @@ This repo packages that workflow as a **reusable open-source skeleton**: group-c
 
 ## Features
 
-### 🗨️ Multi-model AI group chat
+### 🗨️ Multi-model AI group chat (`services/group-chat/`, zero-dependency Node)
 - **Shared transcript**: one timeline is the single source of truth; every member reads the full original record before speaking — no paraphrasing.
-- **@mentions**: @ someone and only they speak; typing @name in the input counts too.
-- **Group rules**: with no mention, only the host replies (no noise); new topics get auto-broken-down by the host, then members speak in turn.
-- **Quote replies**: reply to a specific message without losing context.
-- **Summary cards**: one click turns the discussion into meeting notes with conclusions and action items.
-- **Real-time**: WebSocket `/ws` push, live member online status.
+- **Group rules**: no mention → only the host replies; @someone → only they speak; @所有人 (@everyone) → GPT, DeepSeek, Doubao, Gemini speak in turn; new topics get host breakdown + member sign-ups.
+- **Member-to-member @ replies**: when members @ each other, the server chains replies automatically — even when your chat page is closed (loop caps included).
+- **Auto-advance with an evidence bar**: unfinished goals keep moving — members nudge each other every minute; speeches must carry hard evidence (files/commits/output/links/artifacts), no-evidence rounds pause instead of spinning.
+- **White chat UI**: member avatars/colors/status dots, topic list, left/right bubbles, quote replies, Enter to send, @ picker; incremental loading keeps long topics smooth. Messages persist across restarts.
+- **Per-member config**: each of the four can point at a different gateway/model; unconfigured members are clearly labeled demo mode — never fake output.
 
-### 🏢 3D virtual headquarters
-- Five-story office + basement server room + rooftop garden scene design (dusk-blue palette, warm lighting, glass curtain walls).
-- AI employees with desks and states — working, in meetings, getting coffee, idle — driven by real tasks, not theater.
-- Task boards, dependency chains, approval queues, project progress, notes-to-action-items.
-- ⚠️ Honest note: `services/workspace-3d/` in this repo is a **static placeholder page** for port/deployment verification; the full 3D scene is yours to wire up following [docs/3d-workspace.md](docs/3d-workspace.md) (Three.js etc.).
+### 🏢 3D virtual headquarters (`services/workspace-3d/`, single-file Three.js)
+- B1 server room + five office floors + rooftop garden, cutaway floors: glass curtain walls, dark-bronze fins, warm light strips, desks and screens, a running elevator — dusk-blue by default.
+- 12 AI employees walking their floors (labeled demo state); floor focus, day/dusk/night switching, orbit/zoom.
+- Group chat opens as a side panel over the 3D view, or switch to pure-chat (hides 3D, pauses rendering); your choice is remembered.
 
 ### 🔌 Model integration (two routes)
-- **Official APIs (recommended)**: any OpenAI-compatible endpoint works via `MODEL_API_BASE / MODEL_API_KEY / MODEL_NAME`. Compliant and stable.
+- **Official APIs (recommended)**: any OpenAI-compatible endpoint works via `MODEL_*`, or per member via `MEMBER_<NAME>_BASE/_KEY/_MODEL`. Compliant and stable.
 - **Free web reverse-proxy**: turn free web chat versions into a local OpenAI-compatible gateway. Cheaper, but **risks account bans** — see limitations below and [docs/reverse-proxy.md](docs/reverse-proxy.md).
 - Unconfigured members reply with clearly labeled **demo echoes** — never fake model output.
 
@@ -62,25 +61,38 @@ This repo packages that workflow as a **reusable open-source skeleton**: group-c
 - Anyone building an "AI team" that divides work — coding, content, research, decision support;
 - Developers who want multi-model orchestration, shared context, and task visualization as a starting point.
 
-Not for: people looking for a ready-made SaaS. This is a skeleton — bring your own model credentials, and wire up the full 3D scene yourself.
+Not for: people looking for a ready-made SaaS — bring your own model credentials, and your own domain/certs for public deployment.
 
 ## Quick start
+
+Self-check first (zero dependencies: Node ≥ 18 + python3 + curl; passes in demo mode):
 
 ```bash
 git clone https://github.com/iiojhjl/muse-ai-workflow.git
 cd muse-ai-workflow
-cp .env.example .env        # fill in your own model endpoint & credentials; never commit .env
-docker compose up -d --build
-curl http://127.0.0.1:3000/health
+bash scripts/verify.sh
+# Expect: chat/3D health + pages 200, 7 WS group-rule PASSes
+# (host-only, @GPT-only, @everyone in order, chained @ replies, incremental load,
+#  demo labeling, evidence-bar pause), secret scan clean, VERIFY OK
 ```
 
-Without Docker, run the group-chat service directly (zero dependencies, Node ≥ 18):
+Run without Docker (two terminals):
 
 ```bash
-cd services/group-chat && node server.js   # listens on 3000 by default
+node services/group-chat/server.js                 # chat at http://127.0.0.1:3000/
+cd services/workspace-3d && python3 -m http.server 8080 --bind 127.0.0.1
+# 3D HQ at http://127.0.0.1:8080/ — click "打开群聊" to overlay the chat
 ```
 
-Open `http://127.0.0.1:3000/` for the group chat. The 3D placeholder lives at `services/workspace-3d/index.html`, served on 8080 under Compose. Before going public, follow [docs/reverse-proxy.md](docs/reverse-proxy.md) for Nginx and certificates (`cp nginx/default.conf.example nginx/default.conf` plus your certs).
+Connect real models: `cp .env.example .env`, fill in each member's gateway/model
+(see [docs/reverse-proxy.md](docs/reverse-proxy.md) for the four gateway shapes), then:
+
+```bash
+docker compose up -d --build
+curl http://127.0.0.1:3000/health   # "configured" lists connected members
+```
+
+Before going public, follow [docs/reverse-proxy.md](docs/reverse-proxy.md) for Nginx and certificates (`cp nginx/default.conf.example nginx/default.conf` plus your certs).
 
 ## Architecture
 
@@ -105,18 +117,40 @@ One core design rule: **the shared group transcript is the single source of trut
 ├── docs/
 │   ├── reverse-proxy.md       # Nginx reverse proxy & model gateway (Caddy alternative)
 │   ├── ai-group-chat.md       # Group-chat design: shared timeline, @ orchestration, adapters
-│   ├── 3d-workspace.md        # 3D placeholder notes & extension path
+│   ├── 3d-workspace.md        # 3D HQ: scene, interaction, chat overlay, offline use
 │   └── security-and-faq.md    # Credential hygiene, redaction checklist, FAQ
 ├── nginx/default.conf.example # Nginx config example
+├── scripts/
+│   ├── verify.sh              # One-command self-check: services + rules + scan
+│   └── ws-check.js            # WebSocket group-rule check client
 ├── services/
 │   ├── group-chat/            # Zero-dependency Node group-chat service (hand-rolled WebSocket)
-│   └── workspace-3d/          # 3D workspace static placeholder + nginx hosting
-└── video/                     # Intro video script, subtitles, cover, publish copy
+│   └── workspace-3d/          # Single-file Three.js 3D HQ + nginx hosting
+└── video/                     # Intro video script/subtitles/cover (production paused)
 ```
+
+## What you get · Differences from the author's workspace
+
+Out of the box: a runnable multi-model group chat (group rules / @everyone / chained
+@ replies / auto-advance evidence bar / persistence), a Three.js 3D office HQ
+(cutaway floors / walking employees / day-night / floor focus / chat overlay),
+four-gateway integration docs, Docker stack, and a one-command self-check.
+Add your own model credentials and it runs under the same rules as the author's.
+
+Honest differences (author's workspace is at v166; not included here):
+
+| Author's workspace | This repo |
+|---|---|
+| Task board/Gantt/approvals/CEO dispatch, hiring, performance | Not included (3D is scene + walking-employee demo) |
+| Chat↔task linkage (speech-to-task writeback, closing reports, summary cards) | Not included (chat core loop is implemented) |
+| WeChat push channel (third-party bridge) | Not included; bring your own |
+| Queued backoff retries when upstreams block | Simplified: 3 retries, then honest system notice |
+| Live weather, first-person roaming, furniture editing | Not included |
+| Author's own model credentials/logins | Never included; bring your own |
 
 ## Honest limitations & risks
 
-- **This is a reusable skeleton, not a commercial product replica.** The group-chat service runs as-is; the 3D HQ in-repo is a placeholder page — the full scene is yours to build.
+- **Video production is paused**: `video/` keeps script/subtitles/cover drafts; only the open-source project itself is maintained right now.
 - **Bring your own model credentials.** No real API keys, tokens, or cookies are bundled; official APIs are pay-as-you-go at your expense.
 - **Reverse-proxying risks bans.** Accessing free web versions through unofficial means may violate vendor terms and can get accounts rate-limited or banned. If you do it: use throwaway accounts, bind to 127.0.0.1 only, disable telemetry, pace your calls, and bear the consequences. Official APIs are the safe route.
 - **WeChat push is not in this repo.** The original workflow used a third-party bridge; bring your own channel — only the design is documented here.

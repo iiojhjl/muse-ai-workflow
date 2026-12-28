@@ -40,7 +40,9 @@ Caddy 原生支持 WebSocket 转发；限流需额外模块。生产环境二选
 
 ## 2. 模型接入：统一成 OpenAI 兼容接口
 
-群聊服务只认一种接口形态：`POST {MODEL_API_BASE}/chat/completions`（OpenAI 兼容）。两条路线：
+群聊服务只认一种接口形态：`POST {BASE}/chat/completions`（OpenAI 兼容）。
+每位成员可单独配置 `MEMBER_<NAME>_BASE/_KEY/_MODEL` 指向不同网关，
+留空回退通用 `MODEL_*`，再留空为演示模式。两条路线：
 
 ### 路线 A：官方 API（推荐）
 
@@ -62,11 +64,19 @@ Caddy 原生支持 WebSocket 转发；限流需额外模块。生产环境二选
 4. **低频串行调用**：并发 1、成员依次发言、控制条数，既符合群聊语义，也降低风控触发概率。
 5. 群聊服务在 Docker 里访问宿主机回环网关时，用 `host.docker.internal` + `extra_hosts: host-gateway`（见 `docker-compose.yml` 注释），不要为了方便把网关改绑 `0.0.0.0`。
 
-可参考的社区项目类型（仅链接引用，请自行审查代码与许可证后再用，本仓库不打包其代码）：
+作者工作区实际采用的四家网关形态（仅类型与链接引用，请自行审查代码与许可证，
+本仓库不打包其代码、不含任何凭证）：
 
-- ChatGPT 网页版转 API 类：<https://github.com/lanqian528/chat2api>
-- 多家网页版统一网关类（DeepSeek/豆包/千问等）：在 GitHub 搜索 `webai-gateway`、`doubao2api` 等关键词，按更新活跃度与代码审查结果选择。
-- Gemini 网页版转 API 类：<https://github.com/Nativu5/gemini-web2api>（同类项目较多，注意甄别）
+| 成员 | 网关形态 | 说明 |
+|---|---|---|
+| GPT | chat2api 类（<https://github.com/lanqian528/chat2api>） | 免登录通道可用但会被上游风控间歇拦截（HTTP 403，几分钟到几小时放行）；登录 token 可能与 IP 绑定被拒。**不要用主力订阅账号**，用小号 |
+| DeepSeek | 官方 API（推荐）或统一网关类（搜索 `webai-gateway`） | 作者最终改用官方 API：`https://api.deepseek.com`，模型如 `deepseek-flash`，按量付费、稳定 |
+| 豆包 | doubao2api bridge 类（搜索 `doubao2api`） | 需本人登录 cookie 导入 bridge 本地状态文件；管理接口靠回环隔离，端口绝不能暴露 |
+| Gemini | gemini-web2api 类（<https://github.com/Nativu5/gemini-web2api> 等） | 匿名通道只有 flash 类模型；登录 cookie 可能几小时失效（浏览器会话绑定），失效自动降级匿名并如实标注 |
+
+统一纪律：四家网关全部只绑 `127.0.0.1`、关遥测、并发 1 串行调用、
+token/cookie 文件权限 600、失效由账号本人重新登录取得；
+守护进程定时探活、挂了自动拉起，连续失败才告警。
 
 ### 风险提示（重要）
 
@@ -85,4 +95,6 @@ MODEL_API_KEY=<你自己的 Key 或网关本地授权码>
 MODEL_NAME=<模型名>
 ```
 
-改完 `docker compose up -d` 重启群聊服务，`curl http://127.0.0.1:3000/health` 里 `modelConfigured` 为 `true` 即已配置；再在群里 @一位成员验证真实回复。
+改完 `docker compose up -d` 重启群聊服务，`curl http://127.0.0.1:3000/health`
+里 `configured` 数组列出已配置成员；再在群里 @一位成员验证真实回复。
+下载后先跑 `bash scripts/verify.sh` 自检（演示模式即可全过）。

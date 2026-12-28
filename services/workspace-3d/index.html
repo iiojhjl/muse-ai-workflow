@@ -3,57 +3,313 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>3D 工作空间（示例占位页）</title>
+<title>AI Headquarters 3D</title>
 <style>
-  body { margin: 0; font-family: system-ui, sans-serif; background: #0d1017; color: #e8eaf0; }
-  main { max-width: 760px; margin: 0 auto; padding: 40px 20px; line-height: 1.7; }
-  .badge { display: inline-block; padding: 2px 10px; border: 1px solid #7cc4ff; color: #7cc4ff; border-radius: 999px; font-size: 13px; }
-  canvas { width: 100%; height: 320px; display: block; background: #141926; border: 1px solid #262c3a; border-radius: 12px; }
-  code { background: #1a1f2b; padding: 1px 6px; border-radius: 6px; }
-  a { color: #7cc4ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         background:#141a2e; color:#eef1f8; height:100dvh; overflow:hidden; }
+  #scene { position:fixed; inset:0; }
+  #hud { position:fixed; top:14px; left:14px; z-index:5; background:rgba(16,20,36,.72);
+         border:1px solid rgba(255,255,255,.14); border-radius:14px; padding:12px 14px; max-width:330px;
+         backdrop-filter: blur(8px); }
+  #hud h1 { font-size:16px; margin:0 0 4px; }
+  #hud p { font-size:12px; color:#aeb6cc; margin:0 0 10px; line-height:1.6; }
+  .btns { display:flex; flex-wrap:wrap; gap:6px; }
+  .btns button { font-size:12px; padding:5px 10px; border-radius:999px; cursor:pointer;
+                 border:1px solid rgba(255,255,255,.22); background:rgba(255,255,255,.06); color:#eef1f8; }
+  .btns button.active { background:#7c5cff; border-color:#7c5cff; }
+  #chatPanel { position:fixed; top:0; right:0; height:100dvh; width:min(460px, 100vw); z-index:6;
+               background:#fff; box-shadow:-12px 0 32px rgba(0,0,0,.35); display:flex; flex-direction:column;
+               transition: transform .25s ease; }
+  #chatPanel.hidden { transform: translateX(105%); }
+  #chatPanel header { display:flex; align-items:center; gap:8px; padding:10px 14px;
+                      border-bottom:1px solid #e6e8ef; color:#1a1d26; font-size:14px; font-weight:700; }
+  #chatPanel header button { margin-left:auto; font-size:12px; padding:5px 10px; border-radius:999px;
+                             border:1px solid #e6e8ef; background:#fff; cursor:pointer; }
+  #chatFrame { flex:1; border:0; width:100%; }
+  body.pure-chat #scene, body.pure-chat #hud { display:none; }
+  body.pure-chat #chatPanel { width:100vw; }
+  #fallback { display:none; position:fixed; inset:auto 14px 14px 14px; z-index:7;
+              background:#fff7e6; color:#7a5a00; border:1px solid #ffe1a8; border-radius:12px;
+              padding:12px 14px; font-size:13px; line-height:1.6; }
+  @media (max-width: 720px) { #hud { max-width:calc(100vw - 28px); } }
 </style>
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
 </head>
 <body>
-<main>
-  <span class="badge">示例占位页 · 非完整 3D 总部</span>
-  <h1>3D 工作空间</h1>
-  <p>这是开源骨架里的<strong>占位示例</strong>：一个零依赖的 Canvas 线框立方体，用来验证静态服务与反向代理链路（容器 8080 → Nginx <code>/</code>）。它<strong>不是</strong>真实项目中的多楼层 3D 办公总部，也不包含员工状态机、寻路或任务系统——那些属于你在骨架之上自行开发的部分，扩展路径见 <code>docs/3d-workspace.md</code>。</p>
-  <canvas id="scene" width="720" height="320"></canvas>
-  <p>拖动可旋转视角。真实 3D 建议用 Three.js / React Three Fiber 构建，员工状态由群聊服务的真实任务事件驱动（没任务就如实显示空闲，不演戏）。</p>
-</main>
+<div id="scene"></div>
+<div id="hud">
+  <h1>🏢 AI Headquarters 3D</h1>
+  <p>B1 机房 · 1F 大厅 · 2F 研究 · 3F 研发 · 4F 会议 · 5F CEO · 屋顶花园。
+     拖动旋转、滚轮缩放。员工状态为场景演示；真实任务状态请看群聊。</p>
+  <div class="btns" id="floorBtns"></div>
+  <div class="btns" style="margin-top:8px">
+    <button data-mode="dusk" class="modeBtn active">🌆 黄昏</button>
+    <button data-mode="day" class="modeBtn">☀️ 白天</button>
+    <button data-mode="night" class="modeBtn">🌙 夜晚</button>
+    <button id="openChat">💬 打开群聊</button>
+  </div>
+</div>
+<aside id="chatPanel" class="hidden">
+  <header>AI 工作群
+    <button id="pureChatBtn">纯群聊（隐藏 3D）</button>
+    <button id="closeChat">关闭</button>
+  </header>
+  <iframe id="chatFrame" title="AI 工作群"></iframe>
+</aside>
+<div id="fallback">⚠️ Three.js CDN 未能加载（离线或网络受限）。3D 场景需要联网加载
+  <code>cdn.jsdelivr.net</code> 的 three@0.160.0；如需完全离线部署，把 three.module.js 与
+  OrbitControls.js 下载到本目录并改 importmap 指向本地文件。群聊面板不受影响。</div>
+
 <script>
-  const canvas = document.getElementById('scene');
-  const ctx = canvas.getContext('2d');
-  let angleX = -0.5, angleY = 0.7, dragging = false, lastX = 0, lastY = 0;
-  const verts = [];
-  for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [-1, 1]) verts.push([x, y, z]);
-  const edges = [[0,1],[0,2],[0,4],[1,3],[1,5],[2,3],[2,6],[3,7],[4,5],[4,6],[5,7],[6,7]];
-  function draw() {
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const cx = canvas.width / 2, cy = canvas.height / 2, scale = 90;
-    const pts = verts.map(([x, y, z]) => {
-      const y1 = y * Math.cos(angleX) - z * Math.sin(angleX);
-      const z1 = y * Math.sin(angleX) + z * Math.cos(angleX);
-      const x2 = x * Math.cos(angleY) + z1 * Math.sin(angleY);
-      return [cx + x2 * scale, cy + y1 * scale];
-    });
-    ctx.strokeStyle = '#7cc4ff'; ctx.lineWidth = 2;
-    for (const [a, b] of edges) {
-      ctx.beginPath(); ctx.moveTo(...pts[a]); ctx.lineTo(...pts[b]); ctx.stroke();
-    }
-    ctx.fillStyle = '#ffd479';
-    for (const [x, y] of pts) { ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill(); }
+  // 群聊地址：默认同机 3000 端口；部署时可用 ?chat=https://example.com/chat/ 覆盖
+  const chatUrl = new URLSearchParams(location.search).get('chat')
+    || (location.port === '8080' ? location.protocol + '//' + location.hostname + ':3000/' : '/chat/');
+  const panel = document.getElementById('chatPanel');
+  const frame = document.getElementById('chatFrame');
+  let chatLoaded = false;
+  function openChat() {
+    if (!chatLoaded) { frame.src = chatUrl; chatLoaded = true; }
+    panel.classList.remove('hidden');
   }
-  canvas.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
-  window.addEventListener('pointerup', () => { dragging = false; });
-  window.addEventListener('pointermove', (e) => {
-    if (!dragging) return;
-    angleY += (e.clientX - lastX) * 0.01;
-    angleX += (e.clientY - lastY) * 0.01;
-    lastX = e.clientX; lastY = e.clientY;
-    draw();
-  });
-  draw();
+  document.getElementById('openChat').onclick = openChat;
+  document.getElementById('closeChat').onclick = () => {
+    panel.classList.add('hidden');
+    document.body.classList.remove('pure-chat');
+    window.__resume3d && window.__resume3d();
+  };
+  document.getElementById('pureChatBtn').onclick = () => {
+    const pure = document.body.classList.toggle('pure-chat');
+    document.getElementById('pureChatBtn').textContent = pure ? '显示 3D' : '纯群聊（隐藏 3D）';
+    if (pure) window.__pause3d && window.__pause3d(); else window.__resume3d && window.__resume3d();
+  };
+  if (localStorage.getItem('hq-view') === 'pure-chat') { openChat(); document.getElementById('pureChatBtn').click(); }
+  new MutationObserver(() => {
+    localStorage.setItem('hq-view', document.body.classList.contains('pure-chat') ? 'pure-chat' : '3d');
+  }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const container = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+container.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x2b3a67); // 黄昏蓝调
+scene.fog = new THREE.Fog(0x2b3a67, 90, 220);
+
+const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 500);
+camera.position.set(46, 34, 52);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 12, 0);
+controls.maxPolarAngle = Math.PI * 0.52;
+controls.minDistance = 14; controls.maxDistance = 140;
+
+const hemi = new THREE.HemisphereLight(0xbdd0ff, 0x3a2f28, 0.75);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xffb36b, 1.6);
+sun.position.set(-40, 38, 24); sun.castShadow = true;
+scene.add(sun);
+const interior = new THREE.PointLight(0xffc98a, 900, 90, 1.8);
+interior.position.set(0, 16, 0); scene.add(interior);
+
+/* ---------- 建筑：B1 + 5 层 + 屋顶花园，剖面可见 ---------- */
+const FLOORS = [
+  { name: 'B1 机房', y: -3.4, color: 0x2a3040 },
+  { name: '1F 大厅', y: 0, color: 0x8a6a4a },
+  { name: '2F 研究', y: 4.2, color: 0x6b7fa3 },
+  { name: '3F 研发', y: 8.4, color: 0x5f8a7a },
+  { name: '4F 会议', y: 12.6, color: 0x9a7ab8 },
+  { name: '5F CEO', y: 16.8, color: 0xb88a4a },
+];
+const W = 34, D = 20, FH = 4.2;
+const glassMat = new THREE.MeshPhysicalMaterial({
+  color: 0x9fc4e8, transparent: true, opacity: 0.28, roughness: 0.12, metalness: 0.1,
+});
+const bronzeMat = new THREE.MeshStandardMaterial({ color: 0x5a4230, roughness: 0.55, metalness: 0.45 });
+const slabMat = new THREE.MeshStandardMaterial({ color: 0xd8d2c8, roughness: 0.85 });
+const warmMat = new THREE.MeshStandardMaterial({ color: 0xffd9a0, emissive: 0xffb45e, emissiveIntensity: 0.9 });
+
+const building = new THREE.Group(); scene.add(building);
+for (const floor of FLOORS) {
+  const slab = new THREE.Mesh(new THREE.BoxGeometry(W, 0.35, D), slabMat);
+  slab.position.y = floor.y; slab.receiveShadow = true; building.add(slab);
+  // 后墙与侧墙（剖面：正面敞开，可看楼层内部）
+  const back = new THREE.Mesh(new THREE.BoxGeometry(W, FH, 0.3),
+    new THREE.MeshStandardMaterial({ color: floor.color, roughness: 0.9 }));
+  back.position.set(0, floor.y + FH / 2, -D / 2); building.add(back);
+  for (const sx of [-1, 1]) {
+    const side = new THREE.Mesh(new THREE.BoxGeometry(0.3, FH, D), glassMat);
+    side.position.set(sx * W / 2, floor.y + FH / 2, 0); building.add(side);
+  }
+  // 正面玻璃 + 深古铜竖向格栅
+  const front = new THREE.Mesh(new THREE.BoxGeometry(W, FH, 0.12), glassMat);
+  front.position.set(0, floor.y + FH / 2, D / 2); building.add(front);
+  for (let x = -W / 2; x <= W / 2; x += 2.4) {
+    const fin = new THREE.Mesh(new THREE.BoxGeometry(0.32, FH, 0.32), bronzeMat);
+    fin.position.set(x, floor.y + FH / 2, D / 2 + 0.1); building.add(fin);
+  }
+  // 室内暖灯带
+  const strip = new THREE.Mesh(new THREE.BoxGeometry(W - 3, 0.14, 0.3), warmMat);
+  strip.position.set(0, floor.y + FH - 0.35, 2); building.add(strip);
+  // 工位桌
+  for (let i = 0; i < 5; i++) {
+    const desk = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.18, 1.5),
+      new THREE.MeshStandardMaterial({ color: 0xe8e2d6, roughness: 0.8 }));
+    desk.position.set(-12 + i * 6, floor.y + 1.05, -4 + (i % 2) * 7);
+    desk.castShadow = true; building.add(desk);
+    const screen = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.95, 0.08),
+      new THREE.MeshStandardMaterial({ color: 0x101828, emissive: 0x3a6ad8, emissiveIntensity: 0.65 }));
+    screen.position.set(desk.position.x, floor.y + 1.65, desk.position.z - 0.4);
+    building.add(screen);
+  }
+}
+// 屋顶花园
+const roofY = 16.8 + FH;
+const roof = new THREE.Mesh(new THREE.BoxGeometry(W + 1.5, 0.4, D + 1.5), slabMat);
+roof.position.y = roofY; building.add(roof);
+for (let i = 0; i < 26; i++) {
+  const bush = new THREE.Mesh(new THREE.SphereGeometry(0.7 + Math.random() * 0.7, 8, 6),
+    new THREE.MeshStandardMaterial({ color: 0x3f7a4a, roughness: 1 }));
+  bush.position.set((Math.random() - 0.5) * (W - 3), roofY + 0.7, (Math.random() - 0.5) * (D - 3));
+  building.add(bush);
+}
+// 电梯井
+const shaft = new THREE.Mesh(new THREE.BoxGeometry(3.2, roofY + 3.4, 3.2), glassMat);
+shaft.position.set(W / 2 - 2.4, (roofY - 3.4) / 2, -D / 2 + 2.4); building.add(shaft);
+const cab = new THREE.Mesh(new THREE.BoxGeometry(2.6, 3, 2.6), warmMat);
+cab.position.copy(shaft.position); building.add(cab);
+
+// 地面（雨后湿润反光石材的近似）+ 前庭地灯
+const ground = new THREE.Mesh(new THREE.CircleGeometry(85, 48),
+  new THREE.MeshStandardMaterial({ color: 0x232a3d, roughness: 0.35, metalness: 0.25 }));
+ground.rotation.x = -Math.PI / 2; ground.position.y = -3.6; ground.receiveShadow = true;
+scene.add(ground);
+for (let i = -3; i <= 3; i++) {
+  const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.28, 10, 8), warmMat);
+  lamp.position.set(i * 6, -3.1, D / 2 + 7); scene.add(lamp);
+}
+
+/* ---------- 员工：胶囊小人沿楼层路径走动（演示状态） ---------- */
+const STAFF = [
+  ['Muse', 0x7c5cff, 5], ['GPT', 0x10a37f, 3], ['DeepSeek', 0x4d6bfe, 2],
+  ['Doubao', 0xff7a45, 4], ['Gemini', 0x1ba8cb, 2], ['Codex', 0x94a3b8, 3],
+  ['Researcher', 0x38bdf8, 2], ['Designer', 0xf472b6, 4], ['PM', 0xfacc15, 4],
+  ['QA', 0x34d399, 3], ['Ops', 0xfb923c, 1], ['Analyst', 0xa78bfa, 1],
+];
+const employees = STAFF.map(([name, color, floorIdx], i) => {
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.42, 0.85, 4, 10),
+    new THREE.MeshStandardMaterial({ color, roughness: 0.6 }));
+  body.position.y = 1.05; body.castShadow = true; g.add(body);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.34, 14, 12),
+    new THREE.MeshStandardMaterial({ color: 0xf2c9a4, roughness: 0.7 }));
+  head.position.y = 2.05; g.add(head);
+  const floorY = FLOORS[floorIdx].y;
+  g.position.set(-13 + (i % 6) * 5, floorY + 0.18, -5 + (i % 3) * 5);
+  building.add(g);
+  return { name, group: g, floorY, target: g.position.clone(), wait: Math.random() * 3, speed: 1.6 + Math.random() };
+});
+function newTarget(e) {
+  e.target.set((Math.random() - 0.5) * (W - 6), e.floorY + 0.18, (Math.random() - 0.5) * (D - 6));
+}
+
+/* ---------- 昼夜模式 ---------- */
+const MODES = {
+  dusk:  { bg: 0x2b3a67, sun: 0xffb36b, sunI: 1.6, hemiI: 0.75, warm: 0.9 },
+  day:   { bg: 0x9ec8ee, sun: 0xffffff, sunI: 2.4, hemiI: 1.15, warm: 0.25 },
+  night: { bg: 0x0b1024, sun: 0x8fb0ff, sunI: 0.35, hemiI: 0.32, warm: 1.6 },
+};
+function setMode(name) {
+  const m = MODES[name]; if (!m) return;
+  scene.background.set(m.bg); scene.fog.color.set(m.bg);
+  sun.color.set(m.sun); sun.intensity = m.sunI; hemi.intensity = m.hemiI;
+  warmMat.emissiveIntensity = m.warm;
+  document.querySelectorAll('.modeBtn').forEach((b) => b.classList.toggle('active', b.dataset.mode === name));
+}
+document.querySelectorAll('.modeBtn').forEach((b) => { b.onclick = () => setMode(b.dataset.mode); });
+const hour = new Date().getHours();
+setMode(hour >= 7 && hour < 17 ? 'day' : hour >= 17 && hour < 20 ? 'dusk' : 'night');
+
+/* ---------- 楼层聚焦 ---------- */
+let camGoal = null;
+const floorBtns = document.getElementById('floorBtns');
+const allBtn = document.createElement('button');
+allBtn.textContent = '全楼'; allBtn.className = 'active';
+allBtn.onclick = () => focusFloor(null, allBtn);
+floorBtns.appendChild(allBtn);
+FLOORS.forEach((floor, idx) => {
+  const b = document.createElement('button');
+  b.textContent = floor.name;
+  b.onclick = () => focusFloor(idx, b);
+  floorBtns.appendChild(b);
+});
+function focusFloor(idx, btn) {
+  floorBtns.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b === btn));
+  if (idx === null) camGoal = { pos: new THREE.Vector3(46, 34, 52), tgt: new THREE.Vector3(0, 12, 0) };
+  else {
+    const y = FLOORS[idx].y + 2.2;
+    camGoal = { pos: new THREE.Vector3(16, y + 5, 40), tgt: new THREE.Vector3(0, y, 0) };
+  }
+}
+
+/* ---------- 渲染循环（纯群聊时暂停，省电） ---------- */
+let running = true, raf = 0;
+const clock = new THREE.Clock();
+function animate() {
+  if (!running) return;
+  raf = requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+  for (const e of employees) {
+    const p = e.group.position;
+    const dist = p.distanceTo(e.target);
+    if (dist < 0.25) {
+      e.wait -= dt;
+      if (e.wait <= 0) { newTarget(e); e.wait = 1.5 + Math.random() * 3.5; }
+    } else {
+      const dir = e.target.clone().sub(p).normalize();
+      p.addScaledVector(dir, Math.min(dist, e.speed * dt));
+      e.group.rotation.y = Math.atan2(dir.x, dir.z);
+      p.y = e.floorY + 0.18 + Math.abs(Math.sin(t * 7 + e.speed * 10)) * 0.07; // 走动起伏
+    }
+  }
+  cab.position.y = 6 + Math.sin(t * 0.35) * 9; // 电梯上下
+  if (camGoal) {
+    camera.position.lerp(camGoal.pos, 0.06);
+    controls.target.lerp(camGoal.tgt, 0.08);
+    if (camera.position.distanceTo(camGoal.pos) < 0.4) camGoal = null;
+  }
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+window.__pause3d = () => { running = false; cancelAnimationFrame(raf); };
+window.__resume3d = () => { if (!running) { running = true; clock.getDelta(); animate(); } };
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+<script>
+  // CDN 加载失败兜底提示（模块脚本失败不会执行上面的代码）
+  setTimeout(() => {
+    if (!document.querySelector('#scene canvas')) {
+      document.getElementById('fallback').style.display = 'block';
+    }
+  }, 6000);
 </script>
 </body>
 </html>
