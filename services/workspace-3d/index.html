@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3D 工作空间（示例占位页）</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #0d1017; color: #e8eaf0; }
+  main { max-width: 760px; margin: 0 auto; padding: 40px 20px; line-height: 1.7; }
+  .badge { display: inline-block; padding: 2px 10px; border: 1px solid #7cc4ff; color: #7cc4ff; border-radius: 999px; font-size: 13px; }
+  canvas { width: 100%; height: 320px; display: block; background: #141926; border: 1px solid #262c3a; border-radius: 12px; }
+  code { background: #1a1f2b; padding: 1px 6px; border-radius: 6px; }
+  a { color: #7cc4ff; }
+</style>
+</head>
+<body>
+<main>
+  <span class="badge">示例占位页 · 非完整 3D 总部</span>
+  <h1>3D 工作空间</h1>
+  <p>这是开源骨架里的<strong>占位示例</strong>：一个零依赖的 Canvas 线框立方体，用来验证静态服务与反向代理链路（容器 8080 → Nginx <code>/</code>）。它<strong>不是</strong>真实项目中的多楼层 3D 办公总部，也不包含员工状态机、寻路或任务系统——那些属于你在骨架之上自行开发的部分，扩展路径见 <code>docs/3d-workspace.md</code>。</p>
+  <canvas id="scene" width="720" height="320"></canvas>
+  <p>拖动可旋转视角。真实 3D 建议用 Three.js / React Three Fiber 构建，员工状态由群聊服务的真实任务事件驱动（没任务就如实显示空闲，不演戏）。</p>
+</main>
+<script>
+  const canvas = document.getElementById('scene');
+  const ctx = canvas.getContext('2d');
+  let angleX = -0.5, angleY = 0.7, dragging = false, lastX = 0, lastY = 0;
+  const verts = [];
+  for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [-1, 1]) verts.push([x, y, z]);
+  const edges = [[0,1],[0,2],[0,4],[1,3],[1,5],[2,3],[2,6],[3,7],[4,5],[4,6],[5,7],[6,7]];
+  function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const cx = canvas.width / 2, cy = canvas.height / 2, scale = 90;
+    const pts = verts.map(([x, y, z]) => {
+      const y1 = y * Math.cos(angleX) - z * Math.sin(angleX);
+      const z1 = y * Math.sin(angleX) + z * Math.cos(angleX);
+      const x2 = x * Math.cos(angleY) + z1 * Math.sin(angleY);
+      return [cx + x2 * scale, cy + y1 * scale];
+    });
+    ctx.strokeStyle = '#7cc4ff'; ctx.lineWidth = 2;
+    for (const [a, b] of edges) {
+      ctx.beginPath(); ctx.moveTo(...pts[a]); ctx.lineTo(...pts[b]); ctx.stroke();
+    }
+    ctx.fillStyle = '#ffd479';
+    for (const [x, y] of pts) { ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill(); }
+  }
+  canvas.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
+  window.addEventListener('pointerup', () => { dragging = false; });
+  window.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    angleY += (e.clientX - lastX) * 0.01;
+    angleX += (e.clientY - lastY) * 0.01;
+    lastX = e.clientX; lastY = e.clientY;
+    draw();
+  });
+  draw();
+</script>
+</body>
+</html>

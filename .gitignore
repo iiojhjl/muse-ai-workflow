@@ -1,0 +1,33 @@
+# 真实配置与凭证（永不入库）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+secrets/
+credentials/
+token.txt
+cookie*.txt
+session.json
+
+# 依赖与构建产物
+node_modules/
+dist/
+build/
+__pycache__/
+*.pyc
+
+# 日志与运行时数据
+*.log
+logs/
+data/
+state/
+*.db
+*.sqlite*
+
+# 系统与编辑器
+.DS_Store
+.idea/
+.vscode/
+*.swp

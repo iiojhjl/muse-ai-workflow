@@ -1,0 +1,71 @@
+# Muse AI Workflow — Nginx 反向代理示例
+# 用法：cp nginx/default.conf.example nginx/default.conf
+# 然后把 example.com 换成你的域名，证书放到 nginx/certs/（fullchain.pem / privkey.pem）。
+# 公网只开 80/443；3000/8080 不直接对公网暴露。
+
+# 限流区：每 IP 每秒 10 个请求（群聊页面与接口）；WebSocket 握手单独更严
+limit_req_zone $binary_remote_addr zone=app_limit:10m rate=10r/s;
+limit_req_zone $binary_remote_addr zone=ws_limit:10m rate=2r/s;
+limit_conn_zone $binary_remote_addr zone=conn_limit:10m;
+
+# HTTP → HTTPS 跳转（本地体验无证书时，可临时只用本段并改 proxy_pass）
+server {
+    listen 80;
+    server_name example.com;
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name example.com;
+
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+
+    # 安全响应头
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options SAMEORIGIN always;
+    add_header Referrer-Policy strict-origin-when-cross-origin always;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+    client_max_body_size 10m;
+    limit_conn conn_limit 50;
+
+    # 3D 工作空间（静态服务 8080）
+    location / {
+        limit_req zone=app_limit burst=20 nodelay;
+        proxy_pass http://workspace-3d:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # AI 群聊页面与接口（服务 3000）
+    location /chat/ {
+        limit_req zone=app_limit burst=20 nodelay;
+        proxy_pass http://group-chat:3000/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # 群聊 WebSocket：必须带 Upgrade 头并拉长超时
+    location /ws {
+        limit_req zone=ws_limit burst=5 nodelay;
+        proxy_pass http://group-chat:3000/ws;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
