@@ -52,6 +52,7 @@ GPT 写代码强，DeepSeek 推理便宜，豆包懂中文梗，Gemini 看长文
 
 ### 🚀 部署
 - **Docker Compose 一键起**：群聊（3000）+ 3D 空间（8080）+ Nginx 反代。
+- **网关守护不掉线**：四家本地网关由 systemd 托管自动重启，守护只探活下指令——我们踩过「探活误报在线 + 巡查脚本里拉进程被超时连带杀」的坑，复盘与模板见 [docs/guardian-and-systemd.md](docs/guardian-and-systemd.md)。
 - **Nginx 为主、Caddy 备选**：公网只开 80/443，内部端口只绑回环/容器网络。
 - 配置全部走 `.env` 占位符，真实凭证永不进仓库。
 
@@ -117,7 +118,9 @@ curl http://127.0.0.1:3000/health   # configured 数组列出已配置成员
 │   ├── reverse-proxy.md       # Nginx 反代与模型网关（Caddy 备选）
 │   ├── ai-group-chat.md       # 群聊：群规、互@链、自动推进证据门槛、接口
 │   ├── 3d-workspace.md        # 3D 总部：场景、交互、群聊叠加、离线部署
-│   └── security-and-faq.md    # 凭证保管、脱敏清单、常见问题
+│   ├── security-and-faq.md    # 凭证保管、脱敏清单、常见问题
+│   └── guardian-and-systemd.md # 网关守护复盘：探活误报、systemd 托管
+├── deploy/systemd/            # 四家网关 unit 模板 + install.sh
 ├── nginx/default.conf.example # Nginx 配置示例
 ├── scripts/
 │   ├── verify.sh              # 一键自检：启动服务+群规+扫描

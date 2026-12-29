@@ -1,0 +1,15 @@
+# Template unit — do not copy as-is. Run ./install.sh (it replaces __HOME__
+# with your home directory), or replace __HOME__ manually. The gateway itself
+# must bind 127.0.0.1 only; never expose these ports publicly.
+[Unit]
+Description=AI group GPT gateway (127.0.0.1:15005)
+After=network.target
+[Service]
+WorkingDirectory=__HOME__/ai-group/gpt
+ExecStart=__HOME__/ai-group/gpt/start.sh
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+KillMode=control-group
+[Install]
+WantedBy=default.target

@@ -52,6 +52,7 @@ This repo packages that workflow as a **runnable open-source release**: multi-mo
 
 ### 🚀 Deployment
 - **Docker Compose one-command stack**: group chat (3000) + 3D workspace (8080) + Nginx reverse proxy.
+- **Gateways that stay up**: the four local model gateways run under systemd with auto-restart; the watchdog only probes health and issues restarts — after we hit both a health-check false-positive and a watchdog timeout that killed the gateways it had just started. Postmortem and unit templates: [docs/guardian-and-systemd.md](docs/guardian-and-systemd.md) (Chinese).
 - **Nginx first, Caddy alternative**: only 80/443 public; internal ports stay on loopback/container network.
 - All config via `.env` placeholders; real credentials never enter the repo.
 
@@ -118,7 +119,9 @@ One core design rule: **the shared group transcript is the single source of trut
 │   ├── reverse-proxy.md       # Nginx reverse proxy & model gateway (Caddy alternative)
 │   ├── ai-group-chat.md       # Group-chat design: shared timeline, @ orchestration, adapters
 │   ├── 3d-workspace.md        # 3D HQ: scene, interaction, chat overlay, offline use
-│   └── security-and-faq.md    # Credential hygiene, redaction checklist, FAQ
+│   ├── security-and-faq.md    # Credential hygiene, redaction checklist, FAQ
+│   └── guardian-and-systemd.md # Gateway watchdog postmortem: systemd supervision
+├── deploy/systemd/            # Gateway unit templates + install.sh
 ├── nginx/default.conf.example # Nginx config example
 ├── scripts/
 │   ├── verify.sh              # One-command self-check: services + rules + scan
