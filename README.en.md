@@ -53,6 +53,7 @@ This repo packages that workflow as a **runnable open-source release**: multi-mo
 ### 🚀 Deployment
 - **Docker Compose one-command stack**: group chat (3000) + 3D workspace (8080) + Nginx reverse proxy.
 - **Gateways that stay up**: the four local model gateways run under systemd with auto-restart; the watchdog only probes health and issues restarts — after we hit both a health-check false-positive and a watchdog timeout that killed the gateways it had just started. Postmortem and unit templates: [docs/guardian-and-systemd.md](docs/guardian-and-systemd.md) (Chinese).
+- **Changelog timeline**: what changed in every version from v1 to now, and in each repository release, is recorded in [CHANGELOG.md](CHANGELOG.md) and kept up to date.
 - **Nginx first, Caddy alternative**: only 80/443 public; internal ports stay on loopback/container network.
 - All config via `.env` placeholders; real credentials never enter the repo.
 

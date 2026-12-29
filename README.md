@@ -53,6 +53,7 @@ GPT 写代码强，DeepSeek 推理便宜，豆包懂中文梗，Gemini 看长文
 ### 🚀 部署
 - **Docker Compose 一键起**：群聊（3000）+ 3D 空间（8080）+ Nginx 反代。
 - **网关守护不掉线**：四家本地网关由 systemd 托管自动重启，守护只探活下指令——我们踩过「探活误报在线 + 巡查脚本里拉进程被超时连带杀」的坑，复盘与模板见 [docs/guardian-and-systemd.md](docs/guardian-and-systemd.md)。
+- **更新时间线**：从 v1 到现在的每一版更新了什么、仓库每个 Release 改了什么，都记在 [CHANGELOG.md](CHANGELOG.md)，持续更新。
 - **Nginx 为主、Caddy 备选**：公网只开 80/443，内部端口只绑回环/容器网络。
 - 配置全部走 `.env` 占位符，真实凭证永不进仓库。
 
