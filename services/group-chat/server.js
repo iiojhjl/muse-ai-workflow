@@ -397,6 +397,12 @@ function diffPreview(oldText, newText) {
     preview: [...removed.slice(0, 5).map((l) => '- ' + l), ...added.slice(0, 5).map((l) => '+ ' + l)].join('\n'),
   };
 }
+// 给字符串输出挂结构化验证元数据（调用方读 .verify；字符串本身保持兼容）
+function attachVerify(text, verify) {
+  const boxed = new String(text); // eslint-disable-line no-new-wrappers
+  boxed.verify = verify;
+  return boxed;
+}
 function execReadTool(tool, args) {
   if (tool === 'list_dir') {
     const abs = resolveToolPath(args.path || '.');
@@ -453,23 +459,35 @@ function execReadTool(tool, args) {
       if (m) { resolveToolPath(m[1]); argv = ['node', ['--check', m[1]]]; }
     }
     if (!argv) throw new Error('run_verify 只允许白名单：git status / git log / node --check <工作目录内文件>');
+    // 结构化验证结果（v0.4.3）：状态/退出码/输出/时间；非零与超时均标失败。
+    const startedAt = new Date().toISOString();
+    const t0 = Date.now();
+    const timeoutMs = Math.max(1, Number(process.env.RUN_VERIFY_TIMEOUT_MS) || 30000);
     try {
       const out = execFileSync(argv[0], argv[1],
-        { cwd: TOOL_ROOT, timeout: 30000, encoding: 'utf8', maxBuffer: 1024 * 1024 });
-      return `$ ${cmd}\nexit 0\n${out.slice(0, 4000) || '（无输出）'}`;
+        { cwd: TOOL_ROOT, timeout: timeoutMs, encoding: 'utf8', maxBuffer: 1024 * 1024 });
+      const text = `$ ${cmd}\nexit 0\n${out.slice(0, 4000) || '（无输出）'}`;
+      return Object.assign(text, {}), attachVerify(text, {
+        status: 'passed', exitCode: 0, timedOut: false,
+        startedAt, finishedAt: new Date().toISOString(), durationMs: Date.now() - t0,
+      });
     } catch (err) {
-      // 退出码非零 = 验证失败（v0.4.2）：抛错让调用方记 ok:false，
-      // 绝不把失败命令标成验证成功；输出与退出码随错误带回留痕。
+      const timedOut = err.code === 'ETIMEDOUT' || err.signal === 'SIGTERM';
       const exitCode = typeof err.status === 'number' ? err.status : null;
       const failure = new Error(
-        `$ ${cmd}\nexit ${exitCode ?? '?'}\n${String(err.stdout || '')}${String(err.stderr || '')}`.slice(0, 4000));
+        `$ ${cmd}\n${timedOut ? `timeout after ${timeoutMs}ms` : `exit ${exitCode ?? '?'}`}\n` +
+        `${String(err.stdout || '')}${String(err.stderr || '')}`.slice(0, 4000));
       failure.exitCode = exitCode;
+      failure.verify = {
+        status: timedOut ? 'timeout' : 'failed', exitCode, timedOut,
+        startedAt, finishedAt: new Date().toISOString(), durationMs: Date.now() - t0,
+      };
       throw failure;
     }
   }
   throw new Error('未知只读工具：' + tool);
 }
-function requestWrite(d, member, args) {
+function requestWrite(d, member, args, taskId) {
   const rel = String(args.path || '');
   const content = String(args.content ?? '');
   if (!rel) throw new Error('write_file 缺 path');
@@ -479,7 +497,8 @@ function requestWrite(d, member, args) {
   const oldText = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : null;
   if (oldText === content) throw new Error('内容与现有文件完全相同，无需写入');
   const req = {
-    id: db.nextToolId++, discussionId: d ? d.id : null, member, tool: 'write_file',
+    id: db.nextToolId++, discussionId: d ? d.id : null, taskId: taskId || null, member, tool: 'write_file',
+    executed: false, // 待审批明确未执行；批准并实际写入后才置 true（v0.4.3）
     path: rel, content, status: 'pending', createdAt: new Date().toISOString(),
     diff: diffPreview(oldText, content),
   };
@@ -721,21 +740,26 @@ async function executeTask(task, actor) {
         try {
           if (tool === 'write_file') {
             const d = task.discussionId ? getDiscussion(task.discussionId) : null;
-            const req = requestWrite(d, member, args);
-            toolRecords.push({ tool, args: { path: args.path }, ok: true, pendingApproval: true,
-              requestId: req.id, output: `write_file ${req.path} 已进审批队列 #${req.id}，批准前未写入`,
+            const req = requestWrite(d, member, args, task.id);
+            toolRecords.push({ tool, args: { path: args.path }, ok: false, executed: false,
+              status: 'pending-approval', pendingApproval: true,
+              requestId: req.id, output: `write_file ${req.path} 已进审批队列 #${req.id}，待审批未执行（批准并实际写入后才记录结果）`,
               at: new Date().toISOString() });
             results.push(`write_file ${req.path} 已进审批队列 #${req.id}（批准前未写入）`);
           } else {
             const out = execReadTool(tool, args);
-            toolRecords.push({ tool, args, ok: true,
-              exitCode: tool === 'run_verify' ? 0 : undefined,
-              output: out.slice(0, 4000), at: new Date().toISOString() });
+            toolRecords.push({ tool, args, ok: true, executed: true,
+              status: tool === 'run_verify' ? 'passed' : 'executed',
+              exitCode: out.verify ? out.verify.exitCode : undefined,
+              verify: out.verify || undefined,
+              output: String(out).slice(0, 4000), at: new Date().toISOString() });
             results.push(`${tool} 真实执行结果：\n${out.slice(0, 4000)}`);
           }
         } catch (err) {
-          toolRecords.push({ tool, args, ok: false,
+          toolRecords.push({ tool, args, ok: false, executed: true,
+            status: err.verify ? err.verify.status : 'failed',
             exitCode: typeof err.exitCode === 'number' ? err.exitCode : undefined,
+            verify: err.verify || undefined,
             output: err.message, at: new Date().toISOString() });
           results.push(`${tool} 执行失败：${err.message}`);
         }
@@ -750,15 +774,20 @@ async function executeTask(task, actor) {
     const evidenceMatch = text.match(/证据[:：]\s*(.+)/);
     const claimed = evidenceMatch ? evidenceMatch[1].slice(0, 500)
       : (demo ? '演示模式产出（未配置模型接口），无真实证据' : '模型产出文本（见交付物全文）');
-    // verified 只在真实工具成功（run_verify 还须退出码 0）时为真（v0.4.2）
-    const verified = toolRecords.some((r) => r.ok && !r.pendingApproval
-      && (r.exitCode === undefined || r.exitCode === 0));
+    // 三档证据（v0.4.3）：模型自述 / 工具执行记录 / 实际验证通过。
+    // verified 只由 run_verify 验证命令退出码 0 产生；读文件成功只是工具记录，
+    // 不代表代码测试通过。
+    const verified = toolRecords.some((r) => r.tool === 'run_verify' && r.ok
+      && r.status === 'passed' && r.exitCode === 0);
     const item = taskStore.deliver(task,
       { summary: text, evidence: claimed }, member,
       { // 服务端生成的验证字段，客户端无从伪造
         programEvidence: verified
-          ? toolRecords.filter((r) => r.ok).map((r) => `${r.tool}: ${r.output.split('\n')[0]}`).join('；').slice(0, 1000)
-          : '未经程序验证：本次执行无成功工具记录，证据仅为模型自述',
+          ? '实际验证通过：' + toolRecords.filter((r) => r.tool === 'run_verify' && r.status === 'passed')
+              .map((r) => `${r.output.split('\n')[0]} exit 0`).join('；').slice(0, 1000)
+          : (toolRecords.some((r) => r.executed)
+              ? '未经程序验证：有工具执行记录（见 toolRecords），但无 run_verify 验证通过，读文件成功不等于测试通过'
+              : '未经程序验证：本次执行无工具记录，证据仅为模型自述'),
         toolRecords, verified, demo,
       });
     emitTask(task, 'delivered');
@@ -825,11 +854,44 @@ function consumeTicket(ticket) {
   tickets.delete(ticket);
   return Boolean(exp && exp > Date.now());
 }
+const sessions = new Map(); // sessionId -> expiresAt（服务端安全会话，v0.4.3）
+function issueSession() {
+  const id = crypto.randomBytes(32).toString('hex');
+  sessions.set(id, Date.now() + 12 * 3600 * 1000);
+  return id;
+}
+function sessionFromCookie(req) {
+  const m = String(req.headers.cookie || '').match(/(?:^|;\s*)hq_session=([a-f0-9]+)/);
+  if (!m) return false;
+  const exp = sessions.get(m[1]);
+  if (!exp || exp < Date.now()) { sessions.delete(m[1]); return false; }
+  return true;
+}
 function authorized(req, url) {
   if (!ACCESS_TOKEN) return true;
   const header = req.headers.authorization || '';
   if (header === `Bearer ${ACCESS_TOKEN}`) return true;
+  if (sessionFromCookie(req)) return true;
   return consumeTicket(url.searchParams.get('ticket'));
+}
+
+/* write 审批结果回写任务交付物工具记录（v0.4.3）：批准实际写入后才记结果 */
+function updateWriteRecord(reqW, executed, output) {
+  if (!reqW.taskId || !taskStore) return;
+  const task = taskStore.get(reqW.taskId);
+  if (!task) return;
+  for (const d of task.deliverables) {
+    for (const r of d.toolRecords || []) {
+      if (r.requestId === reqW.id) {
+        r.executed = executed; r.ok = executed;
+        r.status = executed ? 'executed' : 'rejected';
+        r.pendingApproval = false; r.output = output;
+        r.appliedAt = reqW.appliedAt || null;
+      }
+    }
+  }
+  taskStore.log(task, '工具桥', output + `（申请 #${reqW.id}）`);
+  taskStore.touch(task); emitTask(task, 'tool-write');
 }
 
 /* ---------------- HTTP ---------------- */
@@ -862,13 +924,25 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
   // 3D 页（8080）跨源读任务 API/SSE；令牌仍由 ACCESS_TOKEN 把关
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  // 反射 Origin + 允许凭证：HttpOnly 会话 cookie 跨端口（8080→3000）也能带
+  res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
+  res.setHeader('Access-Control-Allow-Credentials', 'true');
+  res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   try {
     if (p.startsWith('/api/') && !authorized(req, url)) {
       return sendJson(res, 401, { error: '未授权：需带 ACCESS_TOKEN（Authorization: Bearer；SSE/WS 先换一次性票据）' });
+    }
+    if (p === '/api/auth/session' && req.method === 'POST') {
+      // 长期令牌换 HttpOnly 会话 cookie（v0.4.3）：令牌不进 URL/日志/历史，
+      // 前端之后靠 cookie + 一次性票据，sessionStorage 可清。
+      if (!ACCESS_TOKEN) return sendJson(res, 200, { session: false, authRequired: false });
+      const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+      res.setHeader('Set-Cookie',
+        `hq_session=${issueSession()}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${12 * 3600}${secure}`);
+      return sendJson(res, 200, { session: true, expiresIn: 12 * 3600 });
     }
     if (p === '/api/auth/ticket' && req.method === 'POST') {
       // 已过 authorized（Bearer）；未设令牌时返回 null，前端直连
@@ -968,15 +1042,16 @@ const server = http.createServer(async (req, res) => {
           }
           if (action === 'deliver') {
             const key = req.headers['idempotency-key'] || body.idempotencyKey;
-            const seen = taskStore.seenKey(key && 'deliver:' + key);
+            const scoped = key && `deliver:${task.id}:${key}`; // 幂等键绑定任务+操作防串用
+            const seen = taskStore.seenKey(scoped);
             if (seen) return sendJson(res, 200, { task, idempotent: true });
             taskStore.deliver(task, body, actor);
-            taskStore.rememberKey(key && 'deliver:' + key, { taskId: task.id, action: 'deliver' });
+            taskStore.rememberKey(scoped, { taskId: task.id, action: 'deliver' });
             emitTask(task, 'delivered');
             return sendJson(res, 200, { task });
           }
           if (action === 'approve' || action === 'reject') {
-            taskStore.approve(task, { verdict: action, note: body.note }, actor);
+            taskStore.approve(task, { verdict: action, note: body.note, deliverableVersion: body.deliverableVersion }, actor);
             emitTask(task, action === 'approve' ? 'approved' : 'rejected');
             if (action === 'approve') relayDependents(task);
             return sendJson(res, 200, { task });
@@ -993,10 +1068,12 @@ const server = http.createServer(async (req, res) => {
           }
           if (action === 'execute') {
             const key = req.headers['idempotency-key'] || body.idempotencyKey;
-            const seen = taskStore.seenKey(key && 'execute:' + key);
+            const scoped = key && `execute:${task.id}:${key}`;
+            const seen = taskStore.seenKey(scoped);
             if (seen) return sendJson(res, 200, { task, idempotent: true });
-            taskStore.rememberKey(key && 'execute:' + key, { taskId: task.id, action: 'execute' });
+            // 执行成功后才记幂等（v0.4.3）：失败不留错误成功记录，可同键重试
             await executeTask(task, actor);
+            taskStore.rememberKey(scoped, { taskId: task.id, action: 'execute' });
             return sendJson(res, 200, { task });
           }
           if (action === 'log') {
@@ -1049,9 +1126,9 @@ const server = http.createServer(async (req, res) => {
         }
         const out = execReadTool(body.tool, body.args || {});
         if (d) pushMessage(d, '工具桥', 'system', `${member} 调用 ${body.tool} 成功：\n${out.slice(0, 4000)}`);
-        return sendJson(res, 200, { ok: true, output: out });
+        return sendJson(res, 200, { ok: true, output: String(out), verify: out.verify || null });
       } catch (err) {
-        return sendJson(res, 400, { ok: false, error: err.message });
+        return sendJson(res, 400, { ok: false, error: err.message, verify: err.verify || null });
       }
     }
     const tm = p.match(/^\/api\/tool-requests\/(\d+)\/(approve|reject)$/);
@@ -1061,7 +1138,8 @@ const server = http.createServer(async (req, res) => {
       if (reqW.status !== 'pending') return sendJson(res, 409, { error: 'already ' + reqW.status });
       const d = reqW.discussionId ? getDiscussion(reqW.discussionId) : null;
       if (tm[2] === 'reject') {
-        reqW.status = 'rejected'; saveDb();
+        reqW.status = 'rejected'; reqW.executed = false; saveDb();
+        updateWriteRecord(reqW, false, `write_file ${reqW.path} 已驳回，未执行未写入`);
         if (d) pushMessage(d, '工具桥', 'system', `老板驳回 ${reqW.member} 的 write_file ${reqW.path}（申请 #${reqW.id}），未写入。`);
         return sendJson(res, 200, { request: publicToolRequest(reqW) });
       }
@@ -1069,7 +1147,9 @@ const server = http.createServer(async (req, res) => {
         const abs = resolveToolPath(reqW.path); // 批准时再核验路径
         fs.mkdirSync(path.dirname(abs), { recursive: true });
         fs.writeFileSync(abs, reqW.content);
-        reqW.status = 'approved'; reqW.appliedAt = new Date().toISOString(); saveDb();
+        reqW.status = 'approved'; reqW.executed = true;
+        reqW.appliedAt = new Date().toISOString(); saveDb();
+        updateWriteRecord(reqW, true, `已批准并实际写入 ${reqW.path}（${reqW.content.length} 字）`);
         if (d) pushMessage(d, '工具桥', 'system',
           `老板批准并已写入 ${reqW.path}（申请 #${reqW.id}，${reqW.member} 申请，${reqW.content.length} 字）。`);
         broadcast({ type: 'tool-request', request: publicToolRequest(reqW) });

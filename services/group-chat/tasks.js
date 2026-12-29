@@ -126,6 +126,8 @@ class TaskStore {
       logs: [],
       deliverables: [],
       approvals: [],
+      legacyId: input.legacyId ? String(input.legacyId) : null,
+      rawLegacy: input.rawLegacy || null,
       createdBy: actor || '老板',
       createdAt: now,
       updatedAt: now,
@@ -169,13 +171,13 @@ class TaskStore {
       }
     }
     if (to === 'review' || to === 'done') {
-      // 审批门槛（v0.4.2）：无交付物不得进待审批、不得批准归档
+      // 审批状态机（v0.4.3）：普通状态转换不得绕过审批——
+      // 进待审批只能经 deliver 提交交付物，归档只能经 approve 审批具体版本。
       const missing = deliverableGaps(task);
-      if (missing.length) {
-        throw httpError(409,
-          `不能进入${STATUS_LABEL[to]}，缺：${missing.join('、')}。` +
-          '先提交交付物（成果 summary + 证据 evidence）再走审批。');
-      }
+      throw httpError(409,
+        `普通状态转换不能直接进入${STATUS_LABEL[to]}（防绕过审批）。` +
+        (missing.length ? `当前缺：${missing.join('、')}。` : '') +
+        (to === 'review' ? '请用 deliver 提交交付物进待审批。' : '请用 approve 审批最新交付物版本后归档。'));
     }
     const from = task.status;
     task.status = to;
@@ -201,8 +203,14 @@ class TaskStore {
     if (!summary || !evidence) {
       throw httpError(400, '交付物必须含成果 summary 与证据 evidence（文件/提交/输出/链接），执行成功不等于交付');
     }
+    const version = task.deliverables.length + 1;
     const item = {
       id: 'd_' + crypto.randomBytes(4).toString('hex'),
+      version,
+      hash: crypto.createHash('sha256')
+        .update([summary, evidence, JSON.stringify(input.files || []),
+          JSON.stringify(serverEvidence ? serverEvidence.toolRecords || [] : [])].join('\n'))
+        .digest('hex'),
       by: actor || task.assignee || '成员',
       summary: summary.slice(0, 20000),
       evidence: evidence.slice(0, 4000),
@@ -218,6 +226,8 @@ class TaskStore {
       demo: Boolean(serverEvidence && serverEvidence.demo),
       at: new Date().toISOString(),
     };
+    // 交付物更新后旧审批失效（v0.4.3）：历史审批标注 superseded，须对新版本重新审批
+    for (const a of task.approvals) if (a.kind === 'approval') a.superseded = true;
     task.deliverables.push(item);
     task.status = 'review';
     task.blockedReason = '';
@@ -237,9 +247,19 @@ class TaskStore {
         throw httpError(409, `不能批准归档，缺：${missing.join('、')}。先补交付物（成果+证据）再审批。`);
       }
     }
+    const latest = task.deliverables[task.deliverables.length - 1];
+    if (input.deliverableVersion !== undefined && latest
+        && Number(input.deliverableVersion) !== latest.version) {
+      throw httpError(409,
+        `审批版本已过期：你审的是 v${input.deliverableVersion}，最新交付物是 v${latest.version}，请对新版本重新审批。`);
+    }
     const record = {
       by: actor || '老板', verdict, note: String(input.note || '').slice(0, 2000),
       kind: 'approval', at: new Date().toISOString(),
+      deliverableId: latest ? latest.id : null,
+      deliverableVersion: latest ? latest.version : null,
+      deliverableHash: latest ? latest.hash : null,
+      superseded: false,
     };
     task.approvals.push(record);
     task.status = verdict === 'approve' ? 'done' : 'doing';
@@ -255,6 +275,8 @@ class TaskStore {
     const record = {
       by: actor || input.by || '审核员', verdict: input.verdict || 'comment',
       note: opinion.slice(0, 4000), kind: 'cross-review', demo: Boolean(input.demo),
+      deliverableVersion: task.deliverables.length
+        ? task.deliverables[task.deliverables.length - 1].version : null,
       at: new Date().toISOString(),
     };
     task.approvals.push(record);
@@ -270,7 +292,14 @@ class TaskStore {
    * review/done 旧任务无原始交付证据时补一条如实标注的迁移交付记录，
    * verified=false，不冒充程序验证。
    */
+  findByLegacyId(legacyId) {
+    if (!legacyId) return undefined;
+    return [...this.tasks.values()].find((t) => t.legacyId === String(legacyId));
+  }
   importLegacy(input, actor) {
+    // 无损迁移（v0.4.3）：旧 ID 保留并防重复导入；无法映射字段存 rawLegacy
+    const existing = this.findByLegacyId(input.id);
+    if (existing) return existing;
     const status = LEGACY_STATUS_MAP[String(input.status || 'todo').trim()];
     if (!status) {
       throw httpError(400, `旧任务状态无法映射：「${input.status}」，已保留本地未导入`);
@@ -284,6 +313,8 @@ class TaskStore {
       priority: LEGACY_PRIORITY_MAP[String(input.priority || '').trim()] || input.priority,
       dueAt: input.dueAt || input.due || input.deadline || null,
       maxRounds: input.maxRounds, maxRetries: input.maxRetries,
+      legacyId: input.id ? String(input.id) : null,
+      rawLegacy: { ...input },
     }, actor || '旧看板迁移');
     if (input.createdAt && !Number.isNaN(Date.parse(input.createdAt))) {
       task.createdAt = new Date(input.createdAt).toISOString();
@@ -295,6 +326,9 @@ class TaskStore {
       const evidence = String(input.evidence || '').trim();
       task.deliverables.push({
         id: 'd_' + crypto.randomBytes(4).toString('hex'),
+        version: 1,
+        hash: crypto.createHash('sha256')
+          .update([summary, evidence, String(input.id || '')].join('\n')).digest('hex'),
         by: task.assignee || '旧看板迁移',
         summary: summary || `旧看板迁移记录（原状态：${STATUS_LABEL[status]}），无原始成果文本`,
         evidence: evidence || '旧看板 localStorage 迁移，无原始交付证据',

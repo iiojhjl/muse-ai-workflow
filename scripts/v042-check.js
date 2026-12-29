@@ -155,7 +155,7 @@ async function req(port, method, p, body, token) {
     const board = fs.readFileSync(path.join(ROOT, 'services/workspace-3d/index.html'), 'utf8');
     const chat = fs.readFileSync(path.join(ROOT, 'services/group-chat/public/index.html'), 'utf8');
     check('前端换令牌后重连 SSE/WS（代码断言）',
-      board.includes('connectEvents(); // 断开旧连接') && chat.includes('connectWs(); // 断开旧连接'));
+      board.includes('establishSession().then(connectEvents)') && chat.includes('establishSession().then(connectWs)'));
     check('前端令牌不进 SSE/WS URL（代码断言）',
       !board.includes("'?token='") && !chat.includes("'?token='")
       && board.includes('?ticket=') && chat.includes('?ticket='));

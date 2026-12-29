@@ -165,14 +165,24 @@
     const v = prompt('服务端已启用访问令牌，请输入 ACCESS_TOKEN');
     if (v && v.trim() !== accessToken) {
       accessToken = v.trim(); sessionStorage.setItem('access-token', accessToken);
-      connectEvents(); // 断开旧连接，用新令牌重连
+      establishSession().then(connectEvents); // 换会话并断开旧连接，用新令牌重连
     }
     return accessToken;
+  }
+  async function establishSession() {
+    // 长期令牌换 HttpOnly 会话 cookie（v0.4.3），成功后清 sessionStorage
+    if (!accessToken) return;
+    try {
+      const res = await fetch(apiBase + '/api/auth/session', { method: 'POST', credentials: 'include',
+        headers: { Authorization: 'Bearer ' + accessToken } });
+      if (res.ok) sessionStorage.removeItem('access-token');
+    } catch {}
   }
   async function fetchTicket() {
     try {
       const res = await fetch(apiBase + '/api/auth/ticket', { method: 'POST',
-        headers: accessToken ? { Authorization: 'Bearer ' + accessToken } : {} });
+        credentials: 'include',
+      headers: accessToken ? { Authorization: 'Bearer ' + accessToken } : {} });
       if (res.status === 401 && askToken()) return fetchTicket();
       const data = await res.json().catch(() => ({}));
       return data.ticket || '';
@@ -182,7 +192,7 @@
   const typingMembers = new Set();
   const escB = (x) => { const d = document.createElement('div'); d.textContent = x ?? ''; return d.innerHTML; };
   async function api(path, opts = {}, retried) {
-    const res = await fetch(apiBase + path, { ...opts,
+    const res = await fetch(apiBase + path, { ...opts, credentials: 'include',
       headers: { 'Content-Type': 'application/json',
         ...(accessToken ? { Authorization: 'Bearer ' + accessToken } : {}),
         ...(opts.headers || {}) } });
@@ -357,6 +367,8 @@
       const btn = document.createElement('button');
       btn.textContent = '导入旧看板 ' + legacy.length + ' 个任务到服务端';
       btn.onclick = async () => {
+        // 导入前备份（v0.4.3）：整份旧数据留副本，迁移出问题可恢复
+        try { localStorage.setItem('hq-tasks-backup-' + Date.now(), JSON.stringify(legacy)); } catch {}
         // 逐条导入：确认服务端保存成功才删对应本地记录；失败保留本地可重试（v0.4.1）
         btn.disabled = true;
         const remaining = [];
@@ -388,8 +400,7 @@
       note.appendChild(document.createTextNode(' ')); note.appendChild(btn);
     }
   } catch { /* 无旧数据 */ }
-  refreshTasks();
-  connectEvents();
+  establishSession().then(() => { refreshTasks(); connectEvents(); });
 </script>
 
 <script type="module">

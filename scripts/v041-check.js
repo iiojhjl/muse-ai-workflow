@@ -187,8 +187,9 @@ async function req(port, method, p, body, token) {
     const d = r.data.task.deliverables[r.data.task.deliverables.length - 1];
     check('交付物含真实工具记录', !!d && d.toolRecords.some((x) => x.tool === 'read_file' && x.ok
       && x.output.includes('hello tool bridge')));
-    check('程序验证与自述证据分开标注', !!d && d.verified === true
-      && d.programEvidence.includes('read_file') && d.claimedEvidence.includes('docs/note.md'));
+    // v0.4.3 三档证据：只有 read_file 工具记录不算验证通过
+    check('程序验证与自述证据分开标注', !!d && d.verified === false
+      && d.programEvidence.includes('未经程序验证') && d.claimedEvidence.includes('docs/note.md'));
     check('write_file 未批准未写入', !fs.existsSync(path.join(TMP, 'ws', 'docs', 'tool-out.md'))
       && d.toolRecords.some((x) => x.tool === 'write_file' && x.pendingApproval));
     r = await req(proxyPort, 'POST', '/api/tasks', { title: '普通任务', assignee: 'GPT' }, TOKEN);

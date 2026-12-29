@@ -118,3 +118,21 @@
 - 验收：`scripts/v042-check.js` 并入 verify；真机联调照
   [field-test-checklist.md](field-test-checklist.md) 逐项测，
   CI 模拟通过不等于真机验收。
+
+## 七、v0.4.3 规格补齐
+
+- **证据三档**：模型自述 / 工具执行记录 / 实际验证通过分开；
+  `verified` 只由 `run_verify` 退出码 0 产生，读文件成功只是工具记录；
+  `run_verify` 结构化记录状态、退出码、输出、起止时间，超时标失败。
+  `write_file` 待审批标未执行，批准实际写入后回写交付物工具记录。
+- **审批绑版本**：交付物带 `version`+`hash`，审批记录含版本/哈希/
+  审批人/时间/意见；普通 `transition` 不得直达 review/done 绕审批；
+  交付物更新后旧审批 `superseded`，错版本审批 409。
+- **幂等**：键绑定任务+操作；执行成功后才记录，失败同键可重试。
+- **安全会话**：`POST /api/auth/session` 用 Bearer 换 HttpOnly cookie
+  （12 小时，HTTPS 下 Secure），API/SSE/WS 统一认 Bearer/会话/一次性票据；
+  前端换会话后清 sessionStorage，断线重连先全量快照。
+- **无损迁移**：`legacyId` 保留防重复，`rawLegacy` 存原始记录含未映射字段；
+  前端导入前备份到 `hq-tasks-backup-*`。
+- 验收：`scripts/v043-check.js` 并入 verify（模拟环境）；真 Nginx+HTTPS/
+  Windows/手机照联调清单，分别报告不混称。

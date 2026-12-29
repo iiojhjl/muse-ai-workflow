@@ -134,13 +134,23 @@ function askToken() {
   const v = prompt('服务端已启用访问令牌，请输入 ACCESS_TOKEN');
   if (v && v.trim() !== accessToken) {
     accessToken = v.trim(); sessionStorage.setItem('access-token', accessToken);
-    connectWs(); // 断开旧连接，用新令牌重连
+    establishSession().then(connectWs); // 换会话并断开旧连接，用新令牌重连
   }
   return accessToken;
 }
+async function establishSession() {
+    // 长期令牌换 HttpOnly 会话 cookie（v0.4.3），成功后清 sessionStorage
+    if (!accessToken) return;
+    try {
+      const res = await fetch('' + '/api/auth/session', { method: 'POST', credentials: 'include',
+        headers: { Authorization: 'Bearer ' + accessToken } });
+      if (res.ok) sessionStorage.removeItem('access-token');
+    } catch {}
+  }
 async function fetchTicket() {
   try {
     const res = await fetch('/api/auth/ticket', { method: 'POST',
+      credentials: 'include',
       headers: accessToken ? { Authorization: 'Bearer ' + accessToken } : {} });
     if (res.status === 401 && askToken()) return fetchTicket();
     const data = await res.json().catch(() => ({}));
@@ -150,7 +160,7 @@ async function fetchTicket() {
 async function api(path, opts = {}, retried) {
   const headers = { ...(opts.headers || {}),
     ...(accessToken ? { Authorization: 'Bearer ' + accessToken } : {}) };
-  const res = await fetch(path, { ...opts, headers });
+  const res = await fetch(path, { ...opts, credentials: 'include', headers });
   if (res.status === 401 && !retried && askToken()) return api(path, opts, true);
   if (!res.ok) throw new Error(path + ' HTTP ' + res.status);
   return res.json();
@@ -390,6 +400,7 @@ setInterval(async () => {
   await loadMembers(); loadToolRequests(); setInterval(loadToolRequests, 15000);
   await loadDiscussions();
   if (discussions.length) await selectDiscussion(discussions[discussions.length - 1].id);
+  await establishSession();
   connectWs();
 })();
 </script>
