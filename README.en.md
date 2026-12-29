@@ -1,5 +1,12 @@
 # Muse AI Workflow
 
+[![Stars](https://img.shields.io/github/stars/iiojhjl/muse-ai-workflow?style=flat-square)](https://github.com/iiojhjl/muse-ai-workflow/stargazers)
+[![Forks](https://img.shields.io/github/forks/iiojhjl/muse-ai-workflow?style=flat-square)](https://github.com/iiojhjl/muse-ai-workflow/forks)
+[![Release](https://img.shields.io/github/v/release/iiojhjl/muse-ai-workflow?style=flat-square)](https://github.com/iiojhjl/muse-ai-workflow/releases)
+[![License](https://img.shields.io/github/license/iiojhjl/muse-ai-workflow?style=flat-square)](LICENSE)
+
+![Muse AI Workflow](docs/social-preview.png)
+
 ## I put four AIs in one group chat — and made them see each other talk
 
 Ever feel like **one AI is not enough, but four AIs are exhausting**?
@@ -170,3 +177,5 @@ Honest differences (author's workspace keeps iterating; still not included):
 ## License
 
 [Apache-2.0](LICENSE), see [NOTICE](NOTICE). Provided "as is", without warranty.
+
+If this project gives you ideas, a Star helps more people find it. Issues and PRs are welcome.

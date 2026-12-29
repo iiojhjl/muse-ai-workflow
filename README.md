@@ -1,5 +1,12 @@
 # Muse AI Workflow
 
+[![Stars](https://img.shields.io/github/stars/iiojhjl/muse-ai-workflow?style=flat-square)](https://github.com/iiojhjl/muse-ai-workflow/stargazers)
+[![Forks](https://img.shields.io/github/forks/iiojhjl/muse-ai-workflow?style=flat-square)](https://github.com/iiojhjl/muse-ai-workflow/forks)
+[![Release](https://img.shields.io/github/v/release/iiojhjl/muse-ai-workflow?style=flat-square)](https://github.com/iiojhjl/muse-ai-workflow/releases)
+[![License](https://img.shields.io/github/license/iiojhjl/muse-ai-workflow?style=flat-square)](LICENSE)
+
+![Muse AI Workflow](docs/social-preview.png)
+
 ## 我把四个 AI 拉进了同一个群，让它们互相看得见、彼此说话
 
 你有没有这种感觉：**一个 AI 不够用，四个 AI 又太累。**
@@ -162,3 +169,5 @@ curl http://127.0.0.1:3000/health   # configured 数组列出已配置成员
 ## 许可证
 
 [Apache-2.0](LICENSE)，见 [NOTICE](NOTICE)。按「原样」提供，不作任何担保。
+
+如果这个项目对你有启发，点个 Star 让更多人看到，也欢迎提 Issue 和 PR。
