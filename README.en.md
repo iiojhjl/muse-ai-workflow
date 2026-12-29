@@ -141,14 +141,21 @@ Out of the box: a runnable multi-model group chat (group rules / @everyone / cha
 four-gateway integration docs, Docker stack, and a one-command self-check.
 Add your own model credentials and it runs under the same rules as the author's.
 
-Honest differences (author's workspace is at v166; not included here):
+Included since v0.3: member tool bridge (read-only tools auto-run with an
+in-chat audit trail; `write_file` goes through an approval queue and is really
+written after approval), queued backoff retries when upstreams block
+(1→2→5→10 min, merged per member), and a task board in the 3D page
+(todo/doing/review/done, CEO dispatch form, approve/reject, localStorage).
+Code is synced to this repo at every major release.
+
+Honest differences (author's workspace keeps iterating; still not included):
 
 | Author's workspace | This repo |
 |---|---|
-| Task board/Gantt/approvals/CEO dispatch, hiring, performance | Not included (3D is scene + walking-employee demo) |
-| Chat↔task linkage (speech-to-task writeback, closing reports, summary cards) | Not included (chat core loop is implemented) |
+| Gantt, hiring, performance, permissions/budgets | Not included (task board + dispatch + approvals included) |
+| Deep chat↔task linkage (speech-to-task writeback, closing reports) | Not included (chat and board coexist; linkage is manual) |
 | WeChat push channel (third-party bridge) | Not included; bring your own |
-| Queued backoff retries when upstreams block | Simplified: 3 retries, then honest system notice |
+| Tool-bridge hardening (patch_file, encoded-credential gate) | Basic version (3 read tools + write approval + credential-path refusal) |
 | Live weather, first-person roaming, furniture editing | Not included |
 | Author's own model credentials/logins | Never included; bring your own |
 

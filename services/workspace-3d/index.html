@@ -32,7 +32,29 @@
   #fallback { display:none; position:fixed; inset:auto 14px 14px 14px; z-index:7;
               background:#fff7e6; color:#7a5a00; border:1px solid #ffe1a8; border-radius:12px;
               padding:12px 14px; font-size:13px; line-height:1.6; }
-  @media (max-width: 720px) { #hud { max-width:calc(100vw - 28px); } }
+  #boardPanel { position:fixed; top:0; left:0; height:100dvh; width:min(860px, 100vw); z-index:6;
+                background:#fff; color:#1a1d26; box-shadow:12px 0 32px rgba(0,0,0,.35);
+                display:flex; flex-direction:column; transition:transform .25s ease; }
+  #boardPanel.hidden { transform:translateX(-105%); }
+  #boardPanel header { display:flex; align-items:center; padding:10px 14px; font-size:14px;
+                       font-weight:700; border-bottom:1px solid #e6e8ef; }
+  #boardPanel header button { margin-left:auto; font-size:12px; padding:5px 10px; border-radius:999px;
+                              border:1px solid #e6e8ef; background:#fff; cursor:pointer; }
+  #taskForm { display:flex; gap:8px; padding:12px 14px; flex-wrap:wrap; }
+  #taskForm input { flex:1; min-width:160px; padding:8px 10px; border:1px solid #dfe3ee; border-radius:8px; }
+  #taskForm button { background:#7c5cff; color:#fff; border:0; border-radius:8px; padding:8px 16px; cursor:pointer; }
+  #boardCols { flex:1; display:grid; grid-template-columns:repeat(4,1fr); gap:10px;
+               padding:0 14px 14px; overflow:auto; }
+  .board-col { background:#f6f7fb; border-radius:12px; padding:10px; min-height:120px; }
+  .board-col h3 { margin:0 0 8px; font-size:13px; }
+  .task-card { background:#fff; border:1px solid #e6e8ef; border-radius:10px; padding:8px;
+               margin-bottom:8px; font-size:12px; }
+  .task-card .owner { color:#7a8199; }
+  .task-card button { font-size:11px; margin:6px 4px 0 0; padding:3px 8px; border-radius:999px;
+                      border:1px solid #dfe3ee; background:#fff; cursor:pointer; }
+  .board-note { font-size:12px; color:#7a8199; padding:0 14px 12px; margin:0; }
+  @media (max-width: 720px) { #hud { max-width:calc(100vw - 28px); }
+    #boardCols { grid-template-columns:repeat(2,1fr); } }
 </style>
 <script type="importmap">
 { "imports": {
@@ -53,6 +75,7 @@
     <button data-mode="day" class="modeBtn">☀️ 白天</button>
     <button data-mode="night" class="modeBtn">🌙 夜晚</button>
     <button id="openChat">💬 打开群聊</button>
+    <button id="openBoard">🗂️ 任务看板</button>
   </div>
 </div>
 <aside id="chatPanel" class="hidden">
@@ -61,6 +84,18 @@
     <button id="closeChat">关闭</button>
   </header>
   <iframe id="chatFrame" title="AI 工作群"></iframe>
+</aside>
+<aside id="boardPanel" class="hidden">
+  <header>🗂️ 任务看板（CEO 派活 · 审批）
+    <button id="closeBoard">关闭</button>
+  </header>
+  <form id="taskForm">
+    <input id="taskTitle" placeholder="任务标题" required maxlength="120">
+    <input id="taskOwner" placeholder="负责人（如 GPT / DeepSeek / 豆包 / Gemini）" maxlength="40">
+    <button type="submit">派活</button>
+  </form>
+  <div id="boardCols"></div>
+  <p class="board-note">看板数据保存在本机浏览器 localStorage；成员真实发言与工具执行在群聊里，交付后在此审批通过/驳回。</p>
 </aside>
 <div id="fallback">⚠️ Three.js CDN 未能加载（离线或网络受限）。3D 场景需要联网加载
   <code>cdn.jsdelivr.net</code> 的 three@0.160.0；如需完全离线部署，把 three.module.js 与
@@ -92,6 +127,48 @@
   new MutationObserver(() => {
     localStorage.setItem('hq-view', document.body.classList.contains('pure-chat') ? 'pure-chat' : '3d');
   }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+
+  /* ---------- 任务看板：待执行/执行中/待审批/已交付，localStorage 持久化 ---------- */
+  const COLS = [['todo','待执行'],['doing','执行中'],['review','待审批'],['done','已交付']];
+  const boardPanel = document.getElementById('boardPanel');
+  let tasks = [];
+  try { tasks = JSON.parse(localStorage.getItem('hq-tasks') || '[]'); } catch { tasks = []; }
+  const saveTasks = () => localStorage.setItem('hq-tasks', JSON.stringify(tasks));
+  const escB = (x) => { const d = document.createElement('div'); d.textContent = x; return d.innerHTML; };
+  function renderBoard() {
+    document.getElementById('boardCols').innerHTML = COLS.map(([key, label]) =>
+      '<div class="board-col" data-col="' + key + '"><h3>' + label + '（' +
+      tasks.filter((t) => t.status === key).length + '）</h3>' +
+      tasks.filter((t) => t.status === key).map((t) =>
+        '<div class="task-card"><b>' + escB(t.title) + '</b>' +
+        (t.owner ? '<div class="owner">负责人：' + escB(t.owner) + '</div>' : '') +
+        '<div>' +
+        (key === 'todo' ? '<button data-move="' + t.id + ':doing">开工</button>' : '') +
+        (key === 'doing' ? '<button data-move="' + t.id + ':review">交审批</button>' : '') +
+        (key === 'review' ? '<button data-move="' + t.id + ':done">✅ 审批通过</button>' +
+                            '<button data-move="' + t.id + ':doing">↩️ 驳回重做</button>' : '') +
+        '<button data-del="' + t.id + '">删除</button></div></div>').join('') + '</div>').join('');
+    document.querySelectorAll('[data-move]').forEach((b) => b.onclick = () => {
+      const [id, st] = b.dataset.move.split(':');
+      const t = tasks.find((x) => x.id === Number(id)); if (t) t.status = st;
+      saveTasks(); renderBoard();
+    });
+    document.querySelectorAll('[data-del]').forEach((b) => b.onclick = () => {
+      tasks = tasks.filter((x) => x.id !== Number(b.dataset.del)); saveTasks(); renderBoard();
+    });
+  }
+  document.getElementById('taskForm').onsubmit = (e) => {
+    e.preventDefault();
+    const title = document.getElementById('taskTitle').value.trim();
+    if (!title) return;
+    tasks.push({ id: Date.now(), title,
+      owner: document.getElementById('taskOwner').value.trim(), status: 'todo',
+      createdAt: new Date().toISOString() });
+    saveTasks(); renderBoard(); e.target.reset();
+  };
+  document.getElementById('openBoard').onclick = () => { renderBoard(); boardPanel.classList.remove('hidden'); };
+  document.getElementById('closeBoard').onclick = () => boardPanel.classList.add('hidden');
+  renderBoard();
 </script>
 
 <script type="module">

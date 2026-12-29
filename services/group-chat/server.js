@@ -32,6 +32,11 @@ const MEMBERS = (process.env.MEMBERS || 'GPT,DeepSeek,Doubao,Gemini')
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data', 'chat.json');
 const AUTO_INTERVAL_MS = parseInt(process.env.AUTO_ADVANCE_INTERVAL_MS || '60000', 10);
 const MODEL_TIMEOUT_MS = parseInt(process.env.MODEL_TIMEOUT_MS || '120000', 10);
+// 工具桥工作目录（白名单根）：默认仓库根，成员工具只能读写此目录内文件。
+const TOOL_ROOT = path.resolve(process.env.TOOL_WORKSPACE || path.join(__dirname, '..', '..'));
+// 被上游拦截/失败的退避重试间隔（毫秒）：默认 1→2→5→10 分钟，可用环境变量覆盖（自检用）。
+const RETRY_BACKOFF_MS = (process.env.RETRY_BACKOFF_MS || '60000,120000,300000,600000')
+  .split(',').map((x) => parseInt(x, 10)).filter((x) => x > 0);
 
 const MEMBER_META = {
   [HOST_NAME]: { color: '#7c5cff', emoji: '👑', role: '群主' },
@@ -53,11 +58,14 @@ function memberConfig(name) {
 function allSpeakers() { return [HOST_NAME, ...MEMBERS]; }
 
 /* ---------------- 持久化 ---------------- */
-let db = { nextDiscussionId: 1, nextMessageId: 1, discussions: [] };
+let db = { nextDiscussionId: 1, nextMessageId: 1, nextToolId: 1, discussions: [], toolRequests: [], retryQueue: [] };
 function loadDb() {
   try {
     const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
     if (parsed && Array.isArray(parsed.discussions)) db = parsed;
+    db.toolRequests = db.toolRequests || [];
+    db.retryQueue = db.retryQueue || [];
+    db.nextToolId = db.nextToolId || 1;
   } catch { /* 首次运行或文件损坏：从空白开始，不伪造历史 */ }
   if (!db.discussions.length) {
     createDiscussion('欢迎来到 AI 工作群',
@@ -142,6 +150,9 @@ function buildContext(d, member, instruction) {
     '以下是群聊完整记录原话（共享时间线为唯一事实源）。看着全部记录直接发言，',
     '可以回应、反驳、补充其他成员的原话；不要复述整段记录，不要替别人发言。',
     '发言纪律：带实物证据（文件路径/提交号/命令输出/链接/具体产出文本）；',
+    '工具桥：需要看文件时输出 ```tool 块，JSON 形如 {"tool":"list_dir","args":{"path":"docs"}}；',
+    '只读工具 list_dir/read_file/search_text 自动执行并回群留痕；write_file 进审批队列，',
+    '老板批准后才真写入。凭证路径永不开放。没看到工具留痕前不要宣称已执行。',
     '没有新证据不要重复表态，明确说缺什么证据、谁去拿。需要别人接力时 @ 对方。',
     instruction ? `本轮要求：${instruction}` : '',
     '--- 群聊记录开始 ---', lines || '（暂无记录）', '--- 群聊记录结束 ---',
@@ -213,6 +224,12 @@ async function speak(d, member, instruction, chain) {
   try {
     const reply = await callModel(d, member, instruction);
     const msg = pushMessage(d, member, member === HOST_NAME ? 'host' : 'member', reply);
+    const toolResults = await processToolBlocks(d, member, reply);
+    if (toolResults.length && !chain.toolFollowup) {
+      chain.toolFollowup = true;
+      await speak(d, member,
+        '工具桥已执行并留痕，结果如下。请据此给结论，带实物证据：\n' + toolResults.join('\n'), chain);
+    }
     if (chain.depth < 3 && chain.count < 12) {
       const { names } = parseMentions(reply);
       for (const target of names) {
@@ -224,8 +241,10 @@ async function speak(d, member, instruction, chain) {
     }
     return msg;
   } catch (err) {
+    const item = enqueueRetry(d, member, instruction);
     return pushMessage(d, '系统', 'system',
-      `${member} 暂时回不了（${err.message}）。已记录，恢复后可重新 @ 他；其他成员不受影响。`);
+      `${member} 暂时回不了（${err.message}）。已排队退避重试（第 ${item.attempt} 次，` +
+      `${Math.round((item.nextAt - Date.now()) / 1000)} 秒后自动补回），其他成员不受影响。`);
   } finally {
     broadcast({ type: 'typing-done', discussionId: d.id, member });
   }
@@ -238,6 +257,170 @@ function orchestrate(d, userText) {
     const chain = { depth: 0, count: speakers.length };
     for (const member of speakers) await speak(d, member, '', chain);
   });
+}
+
+
+/* ---------------- 失败排队退避重试 ----------------
+ * 上游拦截/超时不再丢回信：同议题同成员合并为一条最新待回信，
+ * 按 1→2→5→10 分钟退避（RETRY_BACKOFF_MS 可覆盖），到期自动补回。 */
+function enqueueRetry(d, member, instruction) {
+  const now = Date.now();
+  let item = db.retryQueue.find((x) => x.discussionId === d.id && x.member === member);
+  if (!item) {
+    item = { discussionId: d.id, member, instruction: instruction || '', attempt: 0, nextAt: now, createdAt: now };
+    db.retryQueue.push(item);
+  }
+  item.instruction = instruction || item.instruction;
+  item.attempt = Math.min(item.attempt + 1, RETRY_BACKOFF_MS.length);
+  item.nextAt = now + RETRY_BACKOFF_MS[item.attempt - 1];
+  saveDb();
+  broadcast({ type: 'retries', retries: db.retryQueue });
+  return item;
+}
+setInterval(() => {
+  const now = Date.now();
+  const due = db.retryQueue.filter((x) => x.nextAt <= now);
+  for (const item of due) {
+    db.retryQueue = db.retryQueue.filter((x) => x !== item);
+    saveDb();
+    const d = getDiscussion(item.discussionId);
+    if (!d || d.status !== 'open') continue;
+    enqueue(d, () => speak(d, item.member,
+      item.instruction || '上游恢复后补回：请看着完整记录回信，带实物证据。',
+      { depth: 0, count: 1 })).catch((err) => console.error('retry error', err.message));
+  }
+}, 5000).unref();
+
+/* ---------------- 工具桥 ----------------
+ * 成员输出 ```tool {"tool":"read_file","args":{"path":"README.md"}} ``` 即可动手：
+ * 只读工具（list_dir/read_file/search_text）自动执行并回群留痕；
+ * write_file 进审批队列，老板在界面批准后才真写入 TOOL_ROOT。
+ * 路径白名单 = TOOL_ROOT 内相对路径；凭证类文件名、.git、符号链接越界一律拒绝。 */
+const CREDENTIAL_RE = /(^|\/)(\.env(\..*)?|\.git|.*(token|cookie|secret|password|credential|private[_-]?key).*|id_(rsa|ed25519).*|.*\.(pem|key|p12|keystore))$/i;
+function resolveToolPath(rel) {
+  const clean = String(rel || '.').replace(/\\/g, '/');
+  if (path.isAbsolute(clean)) throw new Error('只接受工作目录内相对路径');
+  if (CREDENTIAL_RE.test(clean) && !/\.env\.example$/.test(clean)) {
+    throw new Error('凭证类路径永不开放');
+  }
+  const abs = path.resolve(TOOL_ROOT, clean);
+  if (abs !== TOOL_ROOT && !abs.startsWith(TOOL_ROOT + path.sep)) throw new Error('路径越出工作目录白名单');
+  // 符号链接指向白名单外同样拒绝（写入不写穿链接）
+  let probe = abs;
+  while (!fs.existsSync(probe) && probe !== TOOL_ROOT) probe = path.dirname(probe);
+  const real = fs.realpathSync(probe);
+  if (real !== TOOL_ROOT && !real.startsWith(TOOL_ROOT + path.sep)) throw new Error('符号链接指向白名单外，拒绝');
+  return abs;
+}
+function diffPreview(oldText, newText) {
+  const oldLines = oldText === null ? [] : oldText.split('\n');
+  const newLines = newText.split('\n');
+  const oldSet = new Set(oldLines); const newSet = new Set(newLines);
+  const added = newLines.filter((l) => !oldSet.has(l));
+  const removed = oldLines.filter((l) => !newSet.has(l));
+  return {
+    isNew: oldText === null, addedCount: added.length, removedCount: removed.length,
+    preview: [...removed.slice(0, 5).map((l) => '- ' + l), ...added.slice(0, 5).map((l) => '+ ' + l)].join('\n'),
+  };
+}
+function execReadTool(tool, args) {
+  if (tool === 'list_dir') {
+    const abs = resolveToolPath(args.path || '.');
+    const entries = fs.readdirSync(abs, { withFileTypes: true })
+      .filter((e) => e.name !== '.git')
+      .map((e) => (e.isDirectory() ? e.name + '/' : e.name)).sort();
+    return entries.join('\n') || '（空目录）';
+  }
+  if (tool === 'read_file') {
+    const abs = resolveToolPath(args.path);
+    const text = fs.readFileSync(abs, 'utf8');
+    const lines = text.split('\n');
+    const start = Math.max(1, Number(args.start_line) || 1);
+    const end = Math.min(lines.length, Number(args.end_line) || start + 399, start + 399);
+    const slice = lines.slice(start - 1, end).join('\n');
+    return (end < lines.length ? `（共 ${lines.length} 行，本次读 ${start}-${end} 行，未读全）\n` : '') + slice.slice(0, 20000);
+  }
+  if (tool === 'search_text') {
+    const query = String(args.query || '');
+    if (!query || query.includes('\n')) throw new Error('query 须为单行非空');
+    const root = resolveToolPath(args.path || '.');
+    const hits = [];
+    const walk = (dir, depth) => {
+      if (depth > 6 || hits.length >= 50) return;
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (e.name === '.git' || e.name === 'node_modules') continue;
+        const full = path.join(dir, e.name);
+        const rel = path.relative(TOOL_ROOT, full);
+        if (CREDENTIAL_RE.test(rel)) continue;
+        if (e.isDirectory()) walk(full, depth + 1);
+        else if (e.isFile() && fs.statSync(full).size < 1024 * 1024) {
+          const text = fs.readFileSync(full, 'utf8');
+          text.split('\n').forEach((line, i) => {
+            if (line.includes(query) && hits.length < 50) hits.push(`${rel}:${i + 1}: ${line.trim().slice(0, 200)}`);
+          });
+        }
+      }
+    };
+    if (fs.statSync(root).isDirectory()) walk(root, 0);
+    else return fs.readFileSync(root, 'utf8').split('\n')
+      .map((line, i) => (line.includes(query) ? `${args.path}:${i + 1}: ${line.trim()}` : ''))
+      .filter(Boolean).slice(0, 50).join('\n') || '（无命中）';
+    return hits.join('\n') || '（无命中）';
+  }
+  throw new Error('未知只读工具：' + tool);
+}
+function requestWrite(d, member, args) {
+  const rel = String(args.path || '');
+  const content = String(args.content ?? '');
+  if (!rel) throw new Error('write_file 缺 path');
+  if (content.length > 120000) throw new Error('write_file 内容超 12 万字，打回不入队');
+  const abs = resolveToolPath(rel);
+  if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) throw new Error('目标是目录，不能写入');
+  const oldText = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : null;
+  if (oldText === content) throw new Error('内容与现有文件完全相同，无需写入');
+  const req = {
+    id: db.nextToolId++, discussionId: d ? d.id : null, member, tool: 'write_file',
+    path: rel, content, status: 'pending', createdAt: new Date().toISOString(),
+    diff: diffPreview(oldText, content),
+  };
+  db.toolRequests.push(req);
+  saveDb();
+  broadcast({ type: 'tool-request', request: publicToolRequest(req) });
+  return req;
+}
+function publicToolRequest(r) {
+  const { content, ...rest } = r;
+  return { ...rest, contentLength: content.length };
+}
+async function processToolBlocks(d, member, text) {
+  const results = [];
+  const blocks = [...String(text).matchAll(/```tool\s*\n?([\s\S]*?)```/g)].slice(0, 4);
+  for (const b of blocks) {
+    let call;
+    try { call = JSON.parse(b[1].trim()); } catch {
+      pushMessage(d, '工具桥', 'system', `${member} 的工具块 JSON 解析失败，已打回：请按 {"tool":"read_file","args":{"path":"..."}} 格式重发。`);
+      continue;
+    }
+    const tool = call.tool || call.name;
+    const args = call.args || call.arguments || {};
+    try {
+      if (tool === 'write_file') {
+        const req = requestWrite(d, member, args);
+        pushMessage(d, '工具桥', 'system',
+          `${member} 申请 write_file ${req.path}（申请 #${req.id}，${req.diff.isNew ? '新建' : '覆盖'}，` +
+          `+${req.diff.addedCount}/-${req.diff.removedCount} 行），已进审批队列，老板批准后才写入。`);
+        results.push(`write_file ${req.path} 已进审批队列 #${req.id}`);
+      } else {
+        const out = execReadTool(tool, args);
+        pushMessage(d, '工具桥', 'system', `${member} 调用 ${tool} ${JSON.stringify(args)} 成功：\n${out.slice(0, 4000)}`);
+        results.push(`${tool} 结果：\n${out.slice(0, 4000)}`);
+      }
+    } catch (err) {
+      pushMessage(d, '工具桥', 'system', `${member} 调用 ${tool} 失败：${err.message}`);
+      results.push(`${tool} 失败：${err.message}`);
+    }
+  }
+  return results;
 }
 
 /* ---------------- 自动推进 + 证据门槛 ---------------- */
@@ -405,6 +588,56 @@ const server = http.createServer(async (req, res) => {
         }).catch((err) => console.error('breakdown error', err.message));
       }
       return sendJson(res, 201, { discussion: publicDiscussion(d) });
+    }
+    if (p === '/api/retries' && req.method === 'GET') {
+      return sendJson(res, 200, { retries: db.retryQueue });
+    }
+    if (p === '/api/tool-requests' && req.method === 'GET') {
+      return sendJson(res, 200, { requests: db.toolRequests.map(publicToolRequest) });
+    }
+    if (p === '/api/tools' && req.method === 'POST') {
+      // 直接工具调用入口（成员发言里的 tool 块走同一执行路径；此入口供界面/自检）
+      const body = await readBody(req);
+      const d = body.discussionId ? getDiscussion(body.discussionId) : db.discussions[0];
+      const member = body.member || '老板';
+      try {
+        if (body.tool === 'write_file') {
+          const reqW = requestWrite(d, member, body.args || {});
+          if (d) pushMessage(d, '工具桥', 'system',
+            `${member} 申请 write_file ${reqW.path}（申请 #${reqW.id}），已进审批队列。`);
+          return sendJson(res, 201, { request: publicToolRequest(reqW) });
+        }
+        const out = execReadTool(body.tool, body.args || {});
+        if (d) pushMessage(d, '工具桥', 'system', `${member} 调用 ${body.tool} 成功：\n${out.slice(0, 4000)}`);
+        return sendJson(res, 200, { ok: true, output: out });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err.message });
+      }
+    }
+    const tm = p.match(/^\/api\/tool-requests\/(\d+)\/(approve|reject)$/);
+    if (tm && req.method === 'POST') {
+      const reqW = db.toolRequests.find((x) => x.id === Number(tm[1]));
+      if (!reqW) return sendJson(res, 404, { error: 'tool request not found' });
+      if (reqW.status !== 'pending') return sendJson(res, 409, { error: 'already ' + reqW.status });
+      const d = reqW.discussionId ? getDiscussion(reqW.discussionId) : null;
+      if (tm[2] === 'reject') {
+        reqW.status = 'rejected'; saveDb();
+        if (d) pushMessage(d, '工具桥', 'system', `老板驳回 ${reqW.member} 的 write_file ${reqW.path}（申请 #${reqW.id}），未写入。`);
+        return sendJson(res, 200, { request: publicToolRequest(reqW) });
+      }
+      try {
+        const abs = resolveToolPath(reqW.path); // 批准时再核验路径
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, reqW.content);
+        reqW.status = 'approved'; reqW.appliedAt = new Date().toISOString(); saveDb();
+        if (d) pushMessage(d, '工具桥', 'system',
+          `老板批准并已写入 ${reqW.path}（申请 #${reqW.id}，${reqW.member} 申请，${reqW.content.length} 字）。`);
+        broadcast({ type: 'tool-request', request: publicToolRequest(reqW) });
+        return sendJson(res, 200, { request: publicToolRequest(reqW) });
+      } catch (err) {
+        reqW.status = 'failed'; saveDb();
+        return sendJson(res, 500, { error: '写入失败：' + err.message });
+      }
     }
     const m = p.match(/^\/api\/discussions\/(\d+)(\/messages|\/auto-advance|\/run)?$/);
     if (m) {
