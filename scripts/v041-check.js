@@ -124,12 +124,14 @@ async function req(port, method, p, body, token) {
     check('/chat/ 返回群聊页', r.status === 200 && (await r.text()).includes('工具桥审批'));
     r = await fetch(`http://127.0.0.1:${proxyPort}/`);
     check('/ 返回 3D 页', r.status === 200 && (await r.text()).includes('任务看板'));
-    // SSE 带令牌经反代收到快照
+    // SSE 带一次性票据经反代收到快照（v0.4.2 起令牌不进 URL）
+    const ticketRes = await req(proxyPort, 'POST', '/api/auth/ticket', {}, TOKEN);
+    const sseTicket = ticketRes.data.ticket;
     const sseOk = await new Promise(async (resolve) => {
       const ctrl = new AbortController();
       const timer = setTimeout(() => { ctrl.abort(); resolve(false); }, 5000);
       try {
-        const res = await fetch(`http://127.0.0.1:${proxyPort}/api/events?token=${TOKEN}`,
+        const res = await fetch(`http://127.0.0.1:${proxyPort}/api/events?ticket=${sseTicket}`,
           { signal: ctrl.signal });
         const reader = res.body.getReader();
         const { value } = await reader.read();
@@ -137,12 +139,13 @@ async function req(port, method, p, body, token) {
         resolve(Buffer.from(value).toString().includes('snapshot'));
       } catch { clearTimeout(timer); resolve(false); }
     });
-    check('SSE 带令牌经反代收到快照', sseOk);
+    check('SSE 带票据经反代收到快照', sseOk);
     // WS 带/不带令牌经反代
+    const wsTicketRes = await req(proxyPort, 'POST', '/api/auth/ticket', {}, TOKEN);
     const wsTest = (withToken) => new Promise((resolve) => {
       const key = Buffer.from('0123456789abcdef').toString('base64');
       const s = require('net').connect(proxyPort, '127.0.0.1', () => {
-        s.write(`GET /ws${withToken ? '?token=' + TOKEN : ''} HTTP/1.1\r\nHost: x\r\n` +
+        s.write(`GET /ws${withToken ? '?ticket=' + wsTicketRes.data.ticket : ''} HTTP/1.1\r\nHost: x\r\n` +
           `Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
       });
       let buf = '';
@@ -151,8 +154,8 @@ async function req(port, method, p, body, token) {
       s.on('error', () => resolve(false));
       setTimeout(() => { s.destroy(); resolve(buf.includes('101')); }, 4000);
     });
-    check('WS 带令牌经反代握手 101', await wsTest(true));
-    check('WS 无令牌经反代被拒', !(await wsTest(false)));
+    check('WS 带票据经反代握手 101', await wsTest(true));
+    check('WS 无票据经反代被拒', !(await wsTest(false)));
 
     console.log('[v041] 2. 跨端同步（双客户端模拟电脑/手机，非真机）');
     r = await req(proxyPort, 'POST', '/api/tasks',
@@ -201,8 +204,8 @@ async function req(port, method, p, body, token) {
                   { id: 'c', title: '旧任务丙', owner: '' }];
     const remaining = [];
     for (const old of legacy) {
-      const rr = await req(proxyPort, 'POST', '/api/tasks',
-        { title: old.title, assignee: old.owner || '', idempotencyKey: 'legacy-' + old.id }, TOKEN);
+      const rr = await req(proxyPort, 'POST', '/api/tasks/import-legacy',
+        { task: old, idempotencyKey: 'legacy-' + old.id }, TOKEN);
       if (rr.status >= 300) remaining.push(old); // 失败保留本地（前端同逻辑）
     }
     check('成功条目导入、失败条目保留', remaining.length === 1 && remaining[0].id === 'b');

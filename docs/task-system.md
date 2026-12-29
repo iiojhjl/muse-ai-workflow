@@ -67,7 +67,9 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| POST | `/api/auth/ticket` | 带 Bearer 换 SSE/WS 一次性票据（60 秒单次） |
 | GET | `/api/tasks` | 任务列表（可 `?status=` 过滤） |
+| POST | `/api/tasks/import-legacy` | 旧看板全字段迁移导入（状态映射，失败 400） |
 | POST | `/api/tasks` | 建任务（支持幂等键） |
 | GET/PATCH | `/api/tasks/:id` | 查/改任务字段 |
 | POST | `/api/tasks/:id/transition` | 状态迁移 `{to, reason, force}` |
@@ -98,3 +100,21 @@
 - 验收：`scripts/v041-check.js`（等价反代路由+鉴权、双客户端跨端模拟、
   慢 mock 取消中断、工具证据、迁移失败保留）已并入 `scripts/verify.sh`。
   真 nginx/HTTPS 与真机手机仍建议部署后实测。
+
+## 六、v0.4.2 复审修复
+
+- **证据不误判**：`run_verify` 退出码非零记 `ok:false` 带退出码；
+  `verified` 只在真实工具成功（run_verify 须退出码 0）时为真。
+  手动提交交付接口剥离客户端自填的 `verified`/`programEvidence`/
+  `toolRecords`，验证字段一律服务端生成。
+- **审批门槛**：无交付物（或缺成果/证据）不得迁移到待审批、
+  不得批准归档，服务端 409 说明缺什么。
+- **一次性票据**：SSE/WS 先带 Bearer 调 `POST /api/auth/ticket`
+  换 60 秒单次票据再连，访问令牌不进 URL/日志，旧 `?token=` 停用；
+  换令牌后前端断开旧连接重连，地址栏 token 自动抹掉。
+- **迁移全字段**：`POST /api/tasks/import-legacy` 映射标题/负责人/状态/
+  优先级/截止/目标/创建时间（状态别名表在 `tasks.js`），无法映射 400
+  保留本地；旧 review/done 无原始证据时补如实标注的迁移记录。
+- 验收：`scripts/v042-check.js` 并入 verify；真机联调照
+  [field-test-checklist.md](field-test-checklist.md) 逐项测，
+  CI 模拟通过不等于真机验收。

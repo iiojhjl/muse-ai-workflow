@@ -458,7 +458,13 @@ function execReadTool(tool, args) {
         { cwd: TOOL_ROOT, timeout: 30000, encoding: 'utf8', maxBuffer: 1024 * 1024 });
       return `$ ${cmd}\nexit 0\n${out.slice(0, 4000) || '（无输出）'}`;
     } catch (err) {
-      return `$ ${cmd}\nexit ${err.status ?? '?'}\n${String(err.stdout || '')}${String(err.stderr || '')}`.slice(0, 4000);
+      // 退出码非零 = 验证失败（v0.4.2）：抛错让调用方记 ok:false，
+      // 绝不把失败命令标成验证成功；输出与退出码随错误带回留痕。
+      const exitCode = typeof err.status === 'number' ? err.status : null;
+      const failure = new Error(
+        `$ ${cmd}\nexit ${exitCode ?? '?'}\n${String(err.stdout || '')}${String(err.stderr || '')}`.slice(0, 4000));
+      failure.exitCode = exitCode;
+      throw failure;
     }
   }
   throw new Error('未知只读工具：' + tool);
@@ -722,11 +728,15 @@ async function executeTask(task, actor) {
             results.push(`write_file ${req.path} 已进审批队列 #${req.id}（批准前未写入）`);
           } else {
             const out = execReadTool(tool, args);
-            toolRecords.push({ tool, args, ok: true, output: out.slice(0, 4000), at: new Date().toISOString() });
+            toolRecords.push({ tool, args, ok: true,
+              exitCode: tool === 'run_verify' ? 0 : undefined,
+              output: out.slice(0, 4000), at: new Date().toISOString() });
             results.push(`${tool} 真实执行结果：\n${out.slice(0, 4000)}`);
           }
         } catch (err) {
-          toolRecords.push({ tool, args, ok: false, output: err.message, at: new Date().toISOString() });
+          toolRecords.push({ tool, args, ok: false,
+            exitCode: typeof err.exitCode === 'number' ? err.exitCode : undefined,
+            output: err.message, at: new Date().toISOString() });
           results.push(`${tool} 执行失败：${err.message}`);
         }
       }
@@ -740,18 +750,17 @@ async function executeTask(task, actor) {
     const evidenceMatch = text.match(/证据[:：]\s*(.+)/);
     const claimed = evidenceMatch ? evidenceMatch[1].slice(0, 500)
       : (demo ? '演示模式产出（未配置模型接口），无真实证据' : '模型产出文本（见交付物全文）');
-    const verified = toolRecords.some((r) => r.ok && !r.pendingApproval);
-    const item = taskStore.deliver(task, {
-      summary: text,
-      evidence: claimed,
-      claimedEvidence: claimed,
-      programEvidence: verified
-        ? toolRecords.filter((r) => r.ok).map((r) => `${r.tool}: ${r.output.split('\n')[0]}`).join('；').slice(0, 1000)
-        : '未经程序验证：本次执行无成功工具记录，证据仅为模型自述',
-      toolRecords,
-      verified,
-      demo,
-    }, member);
+    // verified 只在真实工具成功（run_verify 还须退出码 0）时为真（v0.4.2）
+    const verified = toolRecords.some((r) => r.ok && !r.pendingApproval
+      && (r.exitCode === undefined || r.exitCode === 0));
+    const item = taskStore.deliver(task,
+      { summary: text, evidence: claimed }, member,
+      { // 服务端生成的验证字段，客户端无从伪造
+        programEvidence: verified
+          ? toolRecords.filter((r) => r.ok).map((r) => `${r.tool}: ${r.output.split('\n')[0]}`).join('；').slice(0, 1000)
+          : '未经程序验证：本次执行无成功工具记录，证据仅为模型自述',
+        toolRecords, verified, demo,
+      });
     emitTask(task, 'delivered');
     broadcast({ type: 'typing-done', discussionId: task.discussionId, member, taskId: task.id });
     if (task.reviewer && task.reviewer !== member) {
@@ -801,10 +810,26 @@ function relayDependents(doneTask) {
     }
   }
 }
+/* 一次性短时票据（v0.4.2）：SSE/WS 不能设请求头，改用先带 Bearer 调
+ * POST /api/auth/ticket 换 60 秒单次票据再连接，访问令牌不再出现在 URL
+ * （不进 nginx/浏览器日志）；票据用一次即失效。旧 ?token= 口径已停用。 */
+const tickets = new Map(); // ticket -> expiresAt
+function issueTicket() {
+  const ticket = crypto.randomBytes(24).toString('hex');
+  tickets.set(ticket, Date.now() + 60000);
+  return ticket;
+}
+function consumeTicket(ticket) {
+  if (!ticket) return false;
+  const exp = tickets.get(ticket);
+  tickets.delete(ticket);
+  return Boolean(exp && exp > Date.now());
+}
 function authorized(req, url) {
   if (!ACCESS_TOKEN) return true;
   const header = req.headers.authorization || '';
-  return header === `Bearer ${ACCESS_TOKEN}` || url.searchParams.get('token') === ACCESS_TOKEN;
+  if (header === `Bearer ${ACCESS_TOKEN}`) return true;
+  return consumeTicket(url.searchParams.get('ticket'));
 }
 
 /* ---------------- HTTP ---------------- */
@@ -843,7 +868,27 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   try {
     if (p.startsWith('/api/') && !authorized(req, url)) {
-      return sendJson(res, 401, { error: '未授权：需带 ACCESS_TOKEN（Authorization: Bearer 或 ?token=）' });
+      return sendJson(res, 401, { error: '未授权：需带 ACCESS_TOKEN（Authorization: Bearer；SSE/WS 先换一次性票据）' });
+    }
+    if (p === '/api/auth/ticket' && req.method === 'POST') {
+      // 已过 authorized（Bearer）；未设令牌时返回 null，前端直连
+      return sendJson(res, 200, ACCESS_TOKEN
+        ? { ticket: issueTicket(), expiresIn: 60 }
+        : { ticket: null, expiresIn: 0 });
+    }
+    if (p === '/api/tasks/import-legacy' && req.method === 'POST') {
+      const body = await readBody(req);
+      const key = req.headers['idempotency-key'] || body.idempotencyKey;
+      const seen = taskStore.seenKey(key && 'legacy:' + key);
+      if (seen) return sendJson(res, 200, { task: taskStore.get(seen.taskId), idempotent: true });
+      try {
+        const task = taskStore.importLegacy(body.task || body, body.actor);
+        taskStore.rememberKey(key && 'legacy:' + key, { taskId: task.id, action: 'import-legacy' });
+        emitTask(task, 'created');
+        return sendJson(res, 201, { task });
+      } catch (err) {
+        return sendJson(res, err.statusCode || 500, { error: err.message });
+      }
     }
     if (p === '/health') {
       return sendJson(res, 200, {

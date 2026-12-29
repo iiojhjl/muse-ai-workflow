@@ -157,10 +157,26 @@
   let accessToken = new URLSearchParams(location.search).get('token')
     || sessionStorage.getItem('access-token') || '';
   if (accessToken) sessionStorage.setItem('access-token', accessToken);
+  if (location.search.includes('token=')) {
+    const u = new URL(location.href); u.searchParams.delete('token');
+    history.replaceState(null, '', u);
+  }
   function askToken() {
     const v = prompt('服务端已启用访问令牌，请输入 ACCESS_TOKEN');
-    if (v) { accessToken = v.trim(); sessionStorage.setItem('access-token', accessToken); }
+    if (v && v.trim() !== accessToken) {
+      accessToken = v.trim(); sessionStorage.setItem('access-token', accessToken);
+      connectEvents(); // 断开旧连接，用新令牌重连
+    }
     return accessToken;
+  }
+  async function fetchTicket() {
+    try {
+      const res = await fetch(apiBase + '/api/auth/ticket', { method: 'POST',
+        headers: accessToken ? { Authorization: 'Bearer ' + accessToken } : {} });
+      if (res.status === 401 && askToken()) return fetchTicket();
+      const data = await res.json().catch(() => ({}));
+      return data.ticket || '';
+    } catch { return ''; }
   }
   let tasks = [];
   const typingMembers = new Set();
@@ -277,10 +293,17 @@
         '⚠️ 连不上任务服务（' + apiBase + '）：' + err.message + '。请确认群聊服务在跑。';
     }
   }
-  // SSE 实时推送：快照 + 增量，EventSource 自动重连
-  function connectEvents() {
+  // SSE 实时推送：快照 + 增量；票据单次有效，重连时重新换票
+  let eventSource = null;
+  let eventsGen = 0;
+  async function connectEvents() {
+    const gen = ++eventsGen;
+    if (eventSource) { eventSource.close(); eventSource = null; }
+    const ticket = await fetchTicket();
+    if (gen !== eventsGen) return; // 已有更新的连接请求，旧的作废
     const es = new EventSource(apiBase + '/api/events' +
-      (accessToken ? '?token=' + encodeURIComponent(accessToken) : ''));
+      (ticket ? '?ticket=' + encodeURIComponent(ticket) : ''));
+    eventSource = es;
     es.onmessage = (ev) => {
       let msg; try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.type === 'snapshot') { tasks = msg.tasks; renderBoard(); }
@@ -292,7 +315,13 @@
       if (msg.type === 'typing') { typingMembers.add(msg.member); renderStaffStatus(); }
       if (msg.type === 'typing-done') { typingMembers.delete(msg.member); renderStaffStatus(); }
     };
-    es.onerror = () => { /* EventSource 自动重连，重连后服务端发全量快照 */ };
+    es.onerror = () => {
+      // 票据单次有效，EventSource 自带重连会复用旧 URL 必然 401；
+      // 改为关掉后延迟重新换票重连，重连后服务端发全量快照
+      if (gen !== eventsGen) return;
+      es.close(); if (eventSource === es) eventSource = null;
+      setTimeout(() => { if (gen === eventsGen) connectEvents(); }, 3000);
+    };
   }
   document.getElementById('taskForm').onsubmit = async (e) => {
     e.preventDefault();
@@ -334,9 +363,10 @@
         const failed = [];
         for (const old of legacy) {
           try {
-            await api('/api/tasks', { method: 'POST', body: JSON.stringify({
-              title: old.title, assignee: old.owner || '',
-              idempotencyKey: 'legacy-' + old.id }) });
+            // 全字段迁移（v0.4.2）：整条旧记录发服务端映射（状态/优先级/截止等），
+            // 无法映射服务端 400，本条保留本地如实报告
+            await api('/api/tasks/import-legacy', { method: 'POST', body: JSON.stringify({
+              task: old, idempotencyKey: 'legacy-' + old.id }) });
           } catch (err) {
             remaining.push(old);
             failed.push('「' + (old.title || old.id) + '」' + err.message);

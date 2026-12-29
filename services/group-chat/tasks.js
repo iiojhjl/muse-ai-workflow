@@ -168,8 +168,14 @@ class TaskStore {
         throw httpError(409, `前置任务未交付，不能开始：${unmet.join('；')}。确需越过请传 force 并留痕。`);
       }
     }
-    if (to === 'done' && !task.deliverables.length) {
-      throw httpError(409, '没有交付物不能归档已交付：先提交成果+证据进待审批。');
+    if (to === 'review' || to === 'done') {
+      // 审批门槛（v0.4.2）：无交付物不得进待审批、不得批准归档
+      const missing = deliverableGaps(task);
+      if (missing.length) {
+        throw httpError(409,
+          `不能进入${STATUS_LABEL[to]}，缺：${missing.join('、')}。` +
+          '先提交交付物（成果 summary + 证据 evidence）再走审批。');
+      }
     }
     const from = task.status;
     task.status = to;
@@ -181,7 +187,12 @@ class TaskStore {
     return task;
   }
 
-  deliver(task, input, actor) {
+  /**
+   * 提交交付物。验证字段（verified/programEvidence/toolRecords）一律服务端生成：
+   * 只有服务端内部执行路径（executeTask）能通过 serverEvidence 传入真实工具记录；
+   * 客户端手动提交时传的同名字段一律剥离覆盖，verified 恒为 false（v0.4.2）。
+   */
+  deliver(task, input, actor, serverEvidence) {
     if (!['doing', 'blocked'].includes(task.status)) {
       throw httpError(409, `只有执行中/阻塞的任务能提交交付物，当前是${STATUS_LABEL[task.status]}`);
     }
@@ -196,13 +207,15 @@ class TaskStore {
       summary: summary.slice(0, 20000),
       evidence: evidence.slice(0, 4000),
       files: Array.isArray(input.files) ? input.files.map(String).slice(0, 50) : [],
-      // 证据分开标注（v0.4.1）：模型自述 vs 程序验证（工具桥真实执行记录）
-      claimedEvidence: String(input.claimedEvidence || evidence).slice(0, 1000),
-      programEvidence: String(input.programEvidence ||
-        '未经程序验证：无工具执行记录，证据仅为提交者自述').slice(0, 2000),
-      toolRecords: Array.isArray(input.toolRecords) ? input.toolRecords.slice(0, 20) : [],
-      verified: Boolean(input.verified),
-      demo: Boolean(input.demo),
+      // 证据分开标注：自述取提交者 evidence；程序验证只认服务端工具记录（v0.4.2）
+      claimedEvidence: evidence.slice(0, 1000),
+      programEvidence: serverEvidence
+        ? String(serverEvidence.programEvidence || '').slice(0, 2000)
+        : '未经程序验证：手动提交无服务端工具执行记录，证据仅为提交者自述',
+      toolRecords: serverEvidence && Array.isArray(serverEvidence.toolRecords)
+        ? serverEvidence.toolRecords.slice(0, 20) : [],
+      verified: Boolean(serverEvidence && serverEvidence.verified),
+      demo: Boolean(serverEvidence && serverEvidence.demo),
       at: new Date().toISOString(),
     };
     task.deliverables.push(item);
@@ -217,6 +230,13 @@ class TaskStore {
   approve(task, input, actor) {
     if (task.status !== 'review') throw httpError(409, `只有待审批任务能审批，当前是${STATUS_LABEL[task.status]}`);
     const verdict = input.verdict === 'reject' ? 'reject' : 'approve';
+    if (verdict === 'approve') {
+      // 审批时强制检查成果+证据（v0.4.2）：无交付物不得批准归档
+      const missing = deliverableGaps(task);
+      if (missing.length) {
+        throw httpError(409, `不能批准归档，缺：${missing.join('、')}。先补交付物（成果+证据）再审批。`);
+      }
+    }
     const record = {
       by: actor || '老板', verdict, note: String(input.note || '').slice(0, 2000),
       kind: 'approval', at: new Date().toISOString(),
@@ -243,6 +263,54 @@ class TaskStore {
     return record;
   }
 
+  /**
+   * 旧看板（localStorage）迁移导入（v0.4.2 全字段）：
+   * 标题/负责人/状态/优先级/截止/目标/协作者/审核员/创建时间有的都映射；
+   * 状态别名见 LEGACY_STATUS_MAP，无法映射抛 400，调用方保留本地记录如实报告。
+   * review/done 旧任务无原始交付证据时补一条如实标注的迁移交付记录，
+   * verified=false，不冒充程序验证。
+   */
+  importLegacy(input, actor) {
+    const status = LEGACY_STATUS_MAP[String(input.status || 'todo').trim()];
+    if (!status) {
+      throw httpError(400, `旧任务状态无法映射：「${input.status}」，已保留本地未导入`);
+    }
+    const task = this.create({
+      title: input.title,
+      goal: input.goal || input.description || input.desc || '',
+      assignee: input.assignee || input.owner || '',
+      collaborators: input.collaborators,
+      reviewer: input.reviewer || '',
+      priority: LEGACY_PRIORITY_MAP[String(input.priority || '').trim()] || input.priority,
+      dueAt: input.dueAt || input.due || input.deadline || null,
+      maxRounds: input.maxRounds, maxRetries: input.maxRetries,
+    }, actor || '旧看板迁移');
+    if (input.createdAt && !Number.isNaN(Date.parse(input.createdAt))) {
+      task.createdAt = new Date(input.createdAt).toISOString();
+    }
+    task.status = status;
+    task.blockedReason = status === 'blocked' ? String(input.blockedReason || '旧看板迁移：原状态阻塞').slice(0, 500) : '';
+    if (['review', 'done'].includes(status)) {
+      const summary = String(input.summary || input.deliverable || '').trim();
+      const evidence = String(input.evidence || '').trim();
+      task.deliverables.push({
+        id: 'd_' + crypto.randomBytes(4).toString('hex'),
+        by: task.assignee || '旧看板迁移',
+        summary: summary || `旧看板迁移记录（原状态：${STATUS_LABEL[status]}），无原始成果文本`,
+        evidence: evidence || '旧看板 localStorage 迁移，无原始交付证据',
+        files: Array.isArray(input.files) ? input.files.map(String).slice(0, 50) : [],
+        claimedEvidence: evidence || '旧看板迁移，无原始证据自述',
+        programEvidence: '未经程序验证：旧看板迁移记录，无服务端工具执行记录',
+        toolRecords: [], verified: false, demo: false,
+        at: new Date().toISOString(),
+      });
+    }
+    this.log(task, actor || '旧看板迁移',
+      `旧看板迁移导入：原状态「${input.status || 'todo'}」→ ${STATUS_LABEL[status]}，全字段映射`);
+    this.touch(task);
+    return task;
+  }
+
   /** 预算闸门：返回 null 可继续，返回字符串为超限原因（调用方应阻塞任务）。 */
   budgetGate(task) {
     if (task.roundsUsed >= task.budget.maxRounds) {
@@ -251,6 +319,30 @@ class TaskStore {
     return null;
   }
 }
+
+/** 交付物缺口清单（v0.4.2 审批门槛）：最新交付物须有成果+证据。 */
+function deliverableGaps(task) {
+  const latest = task.deliverables[task.deliverables.length - 1];
+  if (!latest) return ['交付物（成果+证据）'];
+  const missing = [];
+  if (!String(latest.summary || '').trim()) missing.push('交付成果 summary');
+  if (!String(latest.evidence || '').trim()) missing.push('交付证据 evidence');
+  return missing;
+}
+// 旧看板状态映射表（v0.3 看板四列 + 常见别名/中文标签）
+const LEGACY_STATUS_MAP = {
+  todo: 'todo', pending: 'todo', '待执行': 'todo', '未开始': 'todo',
+  doing: 'doing', in_progress: 'doing', 'in-progress': 'doing', '执行中': 'doing', '进行中': 'doing',
+  blocked: 'blocked', '阻塞': 'blocked',
+  review: 'review', in_review: 'review', '待审批': 'review', '待审核': 'review',
+  done: 'done', completed: 'done', '已交付': 'done', '已完成': 'done',
+  failed: 'failed', '失败': 'failed',
+  cancelled: 'cancelled', canceled: 'cancelled', '取消': 'cancelled', '已取消': 'cancelled',
+};
+const LEGACY_PRIORITY_MAP = {
+  low: 'low', normal: 'normal', high: 'high', urgent: 'urgent',
+  '低': 'low', '普通': 'normal', '中': 'normal', '高': 'high', '紧急': 'urgent',
+};
 
 function httpError(code, message) {
   const err = new Error(message);

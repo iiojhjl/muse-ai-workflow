@@ -126,10 +126,26 @@ const memberByName = (n) => members.find((m) => m.name === n);
 let accessToken = new URLSearchParams(location.search).get('token')
   || sessionStorage.getItem('access-token') || '';
 if (accessToken) sessionStorage.setItem('access-token', accessToken);
+if (location.search.includes('token=')) {
+  const u = new URL(location.href); u.searchParams.delete('token');
+  history.replaceState(null, '', u);
+}
 function askToken() {
   const v = prompt('服务端已启用访问令牌，请输入 ACCESS_TOKEN');
-  if (v) { accessToken = v.trim(); sessionStorage.setItem('access-token', accessToken); }
+  if (v && v.trim() !== accessToken) {
+    accessToken = v.trim(); sessionStorage.setItem('access-token', accessToken);
+    connectWs(); // 断开旧连接，用新令牌重连
+  }
   return accessToken;
+}
+async function fetchTicket() {
+  try {
+    const res = await fetch('/api/auth/ticket', { method: 'POST',
+      headers: accessToken ? { Authorization: 'Bearer ' + accessToken } : {} });
+    if (res.status === 401 && askToken()) return fetchTicket();
+    const data = await res.json().catch(() => ({}));
+    return data.ticket || '';
+  } catch { return ''; }
 }
 async function api(path, opts = {}, retried) {
   const headers = { ...(opts.headers || {}),
@@ -301,9 +317,14 @@ $('input').addEventListener('keydown', (e) => {
   }
 });
 let ws = null;
-function connectWs() {
+let wsGen = 0;
+async function connectWs() {
+  const gen = ++wsGen;
+  if (ws) { const old = ws; ws = null; old.onclose = null; try { old.close(); } catch {} }
+  const ticket = await fetchTicket();
+  if (gen !== wsGen) return;
   ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws'
-    + (accessToken ? '?token=' + encodeURIComponent(accessToken) : ''));
+    + (ticket ? '?ticket=' + encodeURIComponent(ticket) : ''));
   ws.onmessage = (ev) => {
     const data = JSON.parse(ev.data);
     if (data.type === 'message' && data.message.discussionId === currentId) {
@@ -316,7 +337,7 @@ function connectWs() {
       loadDiscussions();
     }
   };
-  ws.onclose = () => setTimeout(connectWs, 3000);
+  ws.onclose = () => { if (gen === wsGen) setTimeout(connectWs, 3000); };
 }
 async function send() {
   const input = $('input');
