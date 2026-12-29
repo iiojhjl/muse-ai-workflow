@@ -28,6 +28,8 @@
                              border:1px solid #e6e8ef; background:#fff; cursor:pointer; }
   #chatFrame { flex:1; border:0; width:100%; }
   body.pure-chat #scene, body.pure-chat #hud { display:none; }
+  body.pure-board #scene, body.pure-board #hud { display:none; }
+  body.pure-board #boardPanel { width:100vw; }
   body.pure-chat #chatPanel { width:100vw; }
   #fallback { display:none; position:fixed; inset:auto 14px 14px 14px; z-index:7;
               background:#fff7e6; color:#7a5a00; border:1px solid #ffe1a8; border-radius:12px;
@@ -68,7 +70,9 @@
 <div id="hud">
   <h1>🏢 AI Headquarters 3D</h1>
   <p>B1 机房 · 1F 大厅 · 2F 研究 · 3F 研发 · 4F 会议 · 5F CEO · 屋顶花园。
-     拖动旋转、滚轮缩放。员工状态为场景演示；真实任务状态请看群聊。</p>
+     拖动旋转、滚轮缩放。员工位置与状态由服务端真实任务驱动（SSE 实时），
+     无真实进度时只标「执行中/等待响应」，不显示虚构百分比。点员工看任务详情。</p>
+  <div id="staffStatus" style="font-size:12px;line-height:1.7;color:#dbe2f4"></div>
   <div class="btns" id="floorBtns"></div>
   <div class="btns" style="margin-top:8px">
     <button data-mode="dusk" class="modeBtn active">🌆 黄昏</button>
@@ -76,6 +80,7 @@
     <button data-mode="night" class="modeBtn">🌙 夜晚</button>
     <button id="openChat">💬 打开群聊</button>
     <button id="openBoard">🗂️ 任务看板</button>
+    <button id="pureBoardBtn">📱 纯看板（关 3D）</button>
   </div>
 </div>
 <aside id="chatPanel" class="hidden">
@@ -91,11 +96,17 @@
   </header>
   <form id="taskForm">
     <input id="taskTitle" placeholder="任务标题" required maxlength="120">
-    <input id="taskOwner" placeholder="负责人（如 GPT / DeepSeek / 豆包 / Gemini）" maxlength="40">
+    <input id="taskGoal" placeholder="目标（可选）" maxlength="500">
+    <input id="taskOwner" placeholder="负责人（GPT / DeepSeek / Doubao / Gemini）" maxlength="40">
+    <input id="taskReviewer" placeholder="交叉审核员（可选）" maxlength="40">
+    <select id="taskPriority"><option value="normal">普通</option><option value="high">高</option>
+      <option value="urgent">紧急</option><option value="low">低</option></select>
     <button type="submit">派活</button>
   </form>
   <div id="boardCols"></div>
-  <p class="board-note">看板数据保存在本机浏览器 localStorage；成员真实发言与工具执行在群聊里，交付后在此审批通过/驳回。</p>
+  <p class="board-note" id="boardNote">任务存服务端（SQLite），手机/电脑/群聊同一份数据，SSE 实时同步。
+    执行成功≠交付：提交成果+证据进待审批，审批通过才归档。</p>
+  <div id="taskDetail" style="display:none;padding:0 14px 14px;font-size:12px;line-height:1.7"></div>
 </aside>
 <div id="fallback">⚠️ Three.js CDN 未能加载（离线或网络受限）。3D 场景需要联网加载
   <code>cdn.jsdelivr.net</code> 的 three@0.160.0；如需完全离线部署，把 three.module.js 与
@@ -128,47 +139,189 @@
     localStorage.setItem('hq-view', document.body.classList.contains('pure-chat') ? 'pure-chat' : '3d');
   }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
 
-  /* ---------- 任务看板：待执行/执行中/待审批/已交付，localStorage 持久化 ---------- */
-  const COLS = [['todo','待执行'],['doing','执行中'],['review','待审批'],['done','已交付']];
+  /* ---------- 统一任务看板：服务端 API + SSE 实时同步（v0.4） ----------
+   * 任务存服务端 SQLite，手机/电脑/群聊/3D 同一份数据；断线重连先全量快照。
+   * 旧版 localStorage 看板数据不自动迁移：检测到时提供一键导入按钮。 */
+  const COLS = [['todo','待执行'],['doing','执行中'],['blocked','阻塞'],
+                ['review','待审批'],['done','已交付'],['failed','失败/取消']];
+  const STATUS_LABEL = { todo:'待执行', doing:'执行中', blocked:'阻塞', review:'待审批',
+                         done:'已交付', failed:'失败', cancelled:'取消' };
   const boardPanel = document.getElementById('boardPanel');
+  const apiBase = new URL(chatUrl, location.href).origin;
+  const accessToken = new URLSearchParams(location.search).get('token') || '';
+  const authHeaders = accessToken ? { Authorization: 'Bearer ' + accessToken } : {};
   let tasks = [];
-  try { tasks = JSON.parse(localStorage.getItem('hq-tasks') || '[]'); } catch { tasks = []; }
-  const saveTasks = () => localStorage.setItem('hq-tasks', JSON.stringify(tasks));
-  const escB = (x) => { const d = document.createElement('div'); d.textContent = x; return d.innerHTML; };
+  const typingMembers = new Set();
+  const escB = (x) => { const d = document.createElement('div'); d.textContent = x ?? ''; return d.innerHTML; };
+  async function api(path, opts = {}) {
+    const res = await fetch(apiBase + path, { ...opts,
+      headers: { 'Content-Type': 'application/json', ...authHeaders, ...(opts.headers || {}) } });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+  function colOf(t) { return t.status === 'cancelled' ? 'failed' : t.status; }
   function renderBoard() {
     document.getElementById('boardCols').innerHTML = COLS.map(([key, label]) =>
       '<div class="board-col" data-col="' + key + '"><h3>' + label + '（' +
-      tasks.filter((t) => t.status === key).length + '）</h3>' +
-      tasks.filter((t) => t.status === key).map((t) =>
+      tasks.filter((t) => colOf(t) === key).length + '）</h3>' +
+      tasks.filter((t) => colOf(t) === key).map((t) =>
         '<div class="task-card"><b>' + escB(t.title) + '</b>' +
-        (t.owner ? '<div class="owner">负责人：' + escB(t.owner) + '</div>' : '') +
-        '<div>' +
-        (key === 'todo' ? '<button data-move="' + t.id + ':doing">开工</button>' : '') +
-        (key === 'doing' ? '<button data-move="' + t.id + ':review">交审批</button>' : '') +
-        (key === 'review' ? '<button data-move="' + t.id + ':done">✅ 审批通过</button>' +
-                            '<button data-move="' + t.id + ':doing">↩️ 驳回重做</button>' : '') +
-        '<button data-del="' + t.id + '">删除</button></div></div>').join('') + '</div>').join('');
-    document.querySelectorAll('[data-move]').forEach((b) => b.onclick = () => {
-      const [id, st] = b.dataset.move.split(':');
-      const t = tasks.find((x) => x.id === Number(id)); if (t) t.status = st;
-      saveTasks(); renderBoard();
-    });
-    document.querySelectorAll('[data-del]').forEach((b) => b.onclick = () => {
-      tasks = tasks.filter((x) => x.id !== Number(b.dataset.del)); saveTasks(); renderBoard();
-    });
+        '<div class="owner">负责人：' + escB(t.assignee || '未指派') +
+        (t.reviewer ? ' · 审核：' + escB(t.reviewer) : '') +
+        ' · ' + escB(STATUS_LABEL[t.status]) +
+        (t.status === 'blocked' && t.blockedReason ? '<br>阻塞：' + escB(t.blockedReason) : '') +
+        (t.dependsOn && t.dependsOn.length ? '<br>依赖：' + t.dependsOn.length + ' 个前置' : '') +
+        '</div><div>' +
+        (t.status === 'todo' || t.status === 'blocked' || t.status === 'failed'
+          ? '<button data-act="execute:' + t.id + '">▶ 请负责人执行</button>' : '') +
+        (t.status === 'doing' ? '<button data-act="deliver:' + t.id + '">提交交付物</button>' +
+          '<button data-act="block:' + t.id + '">阻塞</button>' : '') +
+        (t.status === 'review' ? '<button data-act="approve:' + t.id + '">✅ 审批通过</button>' +
+          '<button data-act="reject:' + t.id + '">↩️ 驳回</button>' : '') +
+        '<button data-act="detail:' + t.id + '">详情</button>' +
+        (t.status !== 'done' && t.status !== 'cancelled'
+          ? '<button data-act="cancel:' + t.id + '">取消</button>' : '') +
+        '</div></div>').join('') + '</div>').join('');
+    document.querySelectorAll('[data-act]').forEach((b) => b.onclick = () => taskAction(b.dataset.act));
+    renderStaffStatus();
+    if (window.__setStaffState) window.__setStaffState(tasks, typingMembers);
   }
-  document.getElementById('taskForm').onsubmit = (e) => {
+  function renderStaffStatus() {
+    const el = document.getElementById('staffStatus');
+    if (!el) return;
+    const byMember = {};
+    for (const t of tasks) {
+      if (!t.assignee || ['done', 'cancelled'].includes(t.status)) continue;
+      (byMember[t.assignee] = byMember[t.assignee] || []).push(t);
+    }
+    const names = Object.keys(byMember);
+    el.innerHTML = names.length ? names.map((name) => {
+      const t = byMember[name][0];
+      const state = typingMembers.has(name) ? '等待响应'
+        : t.status === 'doing' ? '执行中' : STATUS_LABEL[t.status];
+      return '● ' + escB(name) + '：' + escB(state) + '「' + escB(t.title) + '」' +
+        (t.status === 'blocked' && t.blockedReason ? '（' + escB(t.blockedReason) + '）' : '');
+    }).join('<br>') : '● 暂无进行中任务，员工空闲';
+  }
+  function showDetail(t) {
+    const el = document.getElementById('taskDetail');
+    el.style.display = 'block';
+    el.innerHTML = '<b>' + escB(t.title) + '</b>（' + escB(STATUS_LABEL[t.status]) + '）<br>' +
+      (t.goal ? '目标：' + escB(t.goal) + '<br>' : '') +
+      '负责人：' + escB(t.assignee || '未指派') + ' · 轮次 ' + t.roundsUsed + '/' + t.budget.maxRounds +
+      ' · 重试 ' + t.retriesUsed + '/' + t.budget.maxRetries + '<br>' +
+      (t.deliverables.length ? '交付物：<br>' + t.deliverables.map((d) =>
+        '— ' + escB(d.by) + (d.demo ? '（演示模式）' : '') + '：' + escB(d.summary.slice(0, 300)) +
+        '<br>　证据：' + escB(d.evidence)).join('<br>') + '<br>' : '') +
+      (t.approvals.length ? '审批/审核记录：<br>' + t.approvals.map((a) =>
+        '— ' + escB(a.by) + ' ' + escB(a.kind === 'cross-review' ? '交叉审核' : a.verdict) +
+        (a.note ? '：' + escB(a.note.slice(0, 300)) : '')).join('<br>') + '<br>' : '') +
+      '日志：<br>' + t.logs.slice(-8).map((l) => '— ' + escB(l.by) + ' ' + escB(l.text)).join('<br>');
+    boardPanel.classList.remove('hidden');
+  }
+  window.__showTaskDetail = (id) => { const t = tasks.find((x) => x.id === id); if (t) showDetail(t); };
+  async function taskAction(spec) {
+    const [act, id] = spec.split(':');
+    const t = tasks.find((x) => x.id === id);
+    try {
+      if (act === 'detail') return showDetail(t);
+      if (act === 'execute') await api('/api/tasks/' + id + '/execute', { method: 'POST', body: '{}' });
+      if (act === 'deliver') {
+        const summary = prompt('交付成果（实际产出文本）'); if (!summary) return;
+        const evidence = prompt('证据（文件路径/提交号/命令输出/链接）'); if (!evidence) return;
+        await api('/api/tasks/' + id + '/deliver', { method: 'POST',
+          body: JSON.stringify({ summary, evidence }) });
+      }
+      if (act === 'approve') await api('/api/tasks/' + id + '/approve', { method: 'POST', body: '{}' });
+      if (act === 'reject') {
+        const note = prompt('驳回意见') || '';
+        await api('/api/tasks/' + id + '/reject', { method: 'POST', body: JSON.stringify({ note }) });
+      }
+      if (act === 'block') {
+        const reason = prompt('阻塞原因'); if (!reason) return;
+        await api('/api/tasks/' + id + '/transition', { method: 'POST',
+          body: JSON.stringify({ to: 'blocked', reason }) });
+      }
+      if (act === 'cancel') await api('/api/tasks/' + id + '/transition', { method: 'POST',
+        body: JSON.stringify({ to: 'cancelled' }) });
+    } catch (err) { alert(err.message); }
+    refreshTasks();
+  }
+  async function refreshTasks() {
+    try {
+      const data = await api('/api/tasks');
+      tasks = data.tasks;
+      renderBoard();
+    } catch (err) {
+      document.getElementById('boardNote').textContent =
+        '⚠️ 连不上任务服务（' + apiBase + '）：' + err.message + '。请确认群聊服务在跑。';
+    }
+  }
+  // SSE 实时推送：快照 + 增量，EventSource 自动重连
+  function connectEvents() {
+    const es = new EventSource(apiBase + '/api/events' +
+      (accessToken ? '?token=' + encodeURIComponent(accessToken) : ''));
+    es.onmessage = (ev) => {
+      let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === 'snapshot') { tasks = msg.tasks; renderBoard(); }
+      if (msg.type === 'task') {
+        const i = tasks.findIndex((t) => t.id === msg.task.id);
+        if (i >= 0) tasks[i] = msg.task; else tasks.push(msg.task);
+        renderBoard();
+      }
+      if (msg.type === 'typing') { typingMembers.add(msg.member); renderStaffStatus(); }
+      if (msg.type === 'typing-done') { typingMembers.delete(msg.member); renderStaffStatus(); }
+    };
+    es.onerror = () => { /* EventSource 自动重连，重连后服务端发全量快照 */ };
+  }
+  document.getElementById('taskForm').onsubmit = async (e) => {
     e.preventDefault();
-    const title = document.getElementById('taskTitle').value.trim();
-    if (!title) return;
-    tasks.push({ id: Date.now(), title,
-      owner: document.getElementById('taskOwner').value.trim(), status: 'todo',
-      createdAt: new Date().toISOString() });
-    saveTasks(); renderBoard(); e.target.reset();
+    try {
+      await api('/api/tasks', { method: 'POST', body: JSON.stringify({
+        title: document.getElementById('taskTitle').value.trim(),
+        goal: document.getElementById('taskGoal').value.trim(),
+        assignee: document.getElementById('taskOwner').value.trim(),
+        reviewer: document.getElementById('taskReviewer').value.trim(),
+        priority: document.getElementById('taskPriority').value,
+      }) });
+      e.target.reset();
+      refreshTasks();
+    } catch (err) { alert(err.message); }
   };
-  document.getElementById('openBoard').onclick = () => { renderBoard(); boardPanel.classList.remove('hidden'); };
-  document.getElementById('closeBoard').onclick = () => boardPanel.classList.add('hidden');
-  renderBoard();
+  document.getElementById('openBoard').onclick = () => { refreshTasks(); boardPanel.classList.remove('hidden'); };
+  document.getElementById('closeBoard').onclick = () => {
+    boardPanel.classList.add('hidden');
+    document.body.classList.remove('pure-board');
+    window.__resume3d && window.__resume3d();
+  };
+  document.getElementById('pureBoardBtn').onclick = () => {
+    const pure = document.body.classList.toggle('pure-board');
+    boardPanel.classList.toggle('hidden', !pure);
+    if (pure) { refreshTasks(); window.__pause3d && window.__pause3d(); }
+    else window.__resume3d && window.__resume3d();
+  };
+  // 旧 localStorage 看板数据：一键导入服务端（不自动迁移，避免重复）
+  try {
+    const legacy = JSON.parse(localStorage.getItem('hq-tasks') || '[]');
+    if (legacy.length) {
+      const note = document.getElementById('boardNote');
+      const btn = document.createElement('button');
+      btn.textContent = '导入旧看板 ' + legacy.length + ' 个任务到服务端';
+      btn.onclick = async () => {
+        for (const old of legacy) {
+          await api('/api/tasks', { method: 'POST', body: JSON.stringify({
+            title: old.title, assignee: old.owner || '',
+            idempotencyKey: 'legacy-' + old.id }) }).catch(() => {});
+        }
+        localStorage.removeItem('hq-tasks');
+        btn.remove(); refreshTasks();
+      };
+      note.appendChild(document.createTextNode(' ')); note.appendChild(btn);
+    }
+  } catch { /* 无旧数据 */ }
+  refreshTasks();
+  connectEvents();
 </script>
 
 <script type="module">
@@ -296,11 +449,44 @@ const employees = STAFF.map(([name, color, floorIdx], i) => {
   const floorY = FLOORS[floorIdx].y;
   g.position.set(-13 + (i % 6) * 5, floorY + 0.18, -5 + (i % 3) * 5);
   building.add(g);
-  return { name, group: g, floorY, target: g.position.clone(), wait: Math.random() * 3, speed: 1.6 + Math.random() };
+  return { name, group: g, body, baseColor: color, floorY, homeFloorY: floorY,
+           target: g.position.clone(), wait: Math.random() * 3, speed: 1.6 + Math.random(),
+           state: 'idle', taskId: null };
 });
 function newTarget(e) {
-  e.target.set((Math.random() - 0.5) * (W - 6), e.floorY + 0.18, (Math.random() - 0.5) * (D - 6));
+  // 真实状态驱动落点：执行回工位层、待审批去 5F 审批区、阻塞原地、讨论去 4F 会议室、空闲休息走动
+  if (e.state === 'doing') e.target.set(-10 + (e.name.length % 5) * 5, e.homeFloorY + 0.18, -4);
+  else if (e.state === 'review') e.target.set(6, FLOORS[5].y + 0.18, 3);
+  else if (e.state === 'discussing') e.target.set(0, FLOORS[4].y + 0.18, 0);
+  else if (e.state === 'blocked') e.target.copy(e.group.position);
+  else e.target.set((Math.random() - 0.5) * (W - 6), e.floorY + 0.18, (Math.random() - 0.5) * (D - 6));
 }
+/* 服务端真实任务 → 员工状态（不显示虚构进度百分比） */
+window.__setStaffState = (taskList, typing) => {
+  for (const e of employees) {
+    const mine = taskList.filter((t) => t.assignee === e.name &&
+      !['done', 'cancelled'].includes(t.status));
+    const active = mine.find((t) => t.status === 'doing') || mine[0];
+    e.taskId = active ? active.id : null;
+    e.state = typing && typing.has(e.name) ? 'discussing'
+      : active ? active.status : 'idle';
+    e.body.material.color.set(e.state === 'blocked' ? 0xd64545 : e.baseColor);
+    newTarget(e);
+  }
+};
+/* 点员工看任务详情（交付待审批时看成果与审查意见） */
+const raycaster = new THREE.Raycaster();
+renderer.domElement.addEventListener('click', (ev) => {
+  const mouse = new THREE.Vector2((ev.clientX / innerWidth) * 2 - 1, -(ev.clientY / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(mouse, camera);
+  const hit = raycaster.intersectObjects(employees.map((e) => e.group), true)[0];
+  if (!hit) return;
+  let obj = hit.object;
+  while (obj && !employees.some((e) => e.group === obj)) obj = obj.parent;
+  const emp = employees.find((e) => e.group === obj);
+  if (emp && emp.taskId && window.__showTaskDetail) window.__showTaskDetail(emp.taskId);
+  else if (emp) alert(emp.name + ' 当前空闲，无进行中任务');
+});
 
 /* ---------- 昼夜模式 ---------- */
 const MODES = {
@@ -359,7 +545,8 @@ function animate() {
       const dir = e.target.clone().sub(p).normalize();
       p.addScaledVector(dir, Math.min(dist, e.speed * dt));
       e.group.rotation.y = Math.atan2(dir.x, dir.z);
-      p.y = e.floorY + 0.18 + Math.abs(Math.sin(t * 7 + e.speed * 10)) * 0.07; // 走动起伏
+      p.y += (e.target.y - p.y) * Math.min(1, dt * 1.2); // 跨层移动（去审批区/会议室）
+      p.y += Math.abs(Math.sin(t * 7 + e.speed * 10)) * 0.02; // 走动起伏
     }
   }
   cab.position.y = 6 + Math.sin(t * 0.35) * 9; // 电梯上下

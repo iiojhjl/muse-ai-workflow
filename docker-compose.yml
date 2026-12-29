@@ -31,6 +31,10 @@ services:
       MEMBER_GEMINI_KEY: "${MEMBER_GEMINI_KEY:-}"
       MEMBER_GEMINI_MODEL: "${MEMBER_GEMINI_MODEL:-}"
       DATA_FILE: "/app/data/chat.json"
+      # 统一任务系统 SQLite（同一数据卷持久化）；组织结构与访问令牌见 .env.example
+      TASK_DB: "/app/data/tasks.db"
+      ACCESS_TOKEN: "${ACCESS_TOKEN:-}"
+      ORG_JSON: "${ORG_JSON:-}"
     volumes:
       - group-chat-data:/app/data
     ports:

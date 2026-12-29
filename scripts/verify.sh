@@ -22,7 +22,7 @@ trap cleanup EXIT
 
 say "启动群聊服务 :$CHAT_PORT（演示模式，临时数据文件）"
 mkdir -p "$TMP/ws/docs" && echo "hello tool bridge" > "$TMP/ws/docs/note.md"
-PORT="$CHAT_PORT" DATA_FILE="$TMP/chat.json" AUTO_ADVANCE_INTERVAL_MS=3600000 \
+PORT="$CHAT_PORT" DATA_FILE="$TMP/chat.json" TASK_DB="$TMP/tasks.db" AUTO_ADVANCE_INTERVAL_MS=3600000 \
   TOOL_WORKSPACE="$TMP/ws" \
   node services/group-chat/server.js >"$TMP/chat.log" 2>&1 &
 CHAT_PID=$!
@@ -44,7 +44,11 @@ check "3D 首页 200" curl -sf "http://127.0.0.1:$HQ_PORT/"
 check "3D 页含 Three.js 场景" bash -c "curl -s http://127.0.0.1:$HQ_PORT/ | grep -q 'three@0.160.0'"
 check "3D 页非占位页" bash -c "! curl -s http://127.0.0.1:$HQ_PORT/ | grep -q '示例占位页'"
 check "3D 页含任务看板" bash -c "curl -s http://127.0.0.1:$HQ_PORT/ | grep -q '任务看板'"
-check "3D 看板四列齐全" bash -c "curl -s http://127.0.0.1:$HQ_PORT/ | grep -q '待审批' && curl -s http://127.0.0.1:$HQ_PORT/ | grep -q '已交付'"
+check "3D 看板状态列齐全" bash -c "curl -s http://127.0.0.1:$HQ_PORT/ | grep -q '待审批' && curl -s http://127.0.0.1:$HQ_PORT/ | grep -q '阻塞' && curl -s http://127.0.0.1:$HQ_PORT/ | grep -q '已交付'"
+check "3D 看板读服务端 API+SSE" bash -c "curl -s http://127.0.0.1:$HQ_PORT/ | grep -q '/api/events'"
+check "3D 纯看板模式" bash -c "curl -s http://127.0.0.1:$HQ_PORT/ | grep -q '纯看板'"
+check "任务接口 200" curl -sf "http://127.0.0.1:$CHAT_PORT/api/tasks"
+check "组织接口 200" curl -sf "http://127.0.0.1:$CHAT_PORT/api/org"
 check "群聊页含工具桥审批面板" bash -c "curl -s http://127.0.0.1:$CHAT_PORT/ | grep -q '工具桥审批'"
 
 say "WebSocket 群规 / @所有人 / 互@链 / 增量加载："
@@ -84,6 +88,37 @@ for i in $(seq 1 40); do
 done
 check "上游失败入重试队列" bash -c "curl -sf http://127.0.0.1:$RETRY_PORT/api/retries | grep -q '\"member\":\"GPT\"'"
 kill "$RETRY_PID" 2>/dev/null
+
+say "统一任务系统验收（跨端/SSE/协作/幂等/预算/接力）："
+TASKS_OUT="$(node scripts/tasks-check.js "$CHAT_PORT")" && TASKS_RC=0 || TASKS_RC=$?
+echo "$TASKS_OUT"
+[ "$TASKS_RC" -eq 0 ] && say "PASS 任务系统检查" || { say "FAIL 任务系统检查"; FAIL=1; }
+DONE_TASK_ID="$(echo "$TASKS_OUT" | sed -n 's/^TASK_ID=//p')"
+
+say "重启服务后任务/日志/审批保留（SQLite 持久化）："
+kill "$CHAT_PID" 2>/dev/null; sleep 1
+PORT="$CHAT_PORT" DATA_FILE="$TMP/chat.json" TASK_DB="$TMP/tasks.db" AUTO_ADVANCE_INTERVAL_MS=3600000 \
+  TOOL_WORKSPACE="$TMP/ws" \
+  node services/group-chat/server.js >"$TMP/chat-restart.log" 2>&1 &
+CHAT_PID=$!
+for i in $(seq 1 30); do curl -sf "http://127.0.0.1:$CHAT_PORT/health" >/dev/null 2>&1 && break; sleep 0.3; done
+if node scripts/tasks-check.js "$CHAT_PORT" after-restart "$DONE_TASK_ID"; then
+  say "PASS 重启持久化检查"
+else
+  say "FAIL 重启持久化检查"; FAIL=1
+fi
+say "任务存储后端：$(curl -s http://127.0.0.1:$CHAT_PORT/health | python3 -c 'import sys,json; print(json.load(sys.stdin)["tasks"])')"
+
+say "访问令牌鉴权（第三实例）："
+AUTH_PORT=$((CHAT_PORT + 2))
+PORT="$AUTH_PORT" DATA_FILE="$TMP/chat3.json" TASK_DB="$TMP/tasks3.db" \
+  AUTO_ADVANCE_INTERVAL_MS=3600000 ACCESS_TOKEN="verify-secret-token" \
+  node services/group-chat/server.js >"$TMP/chat3.log" 2>&1 &
+AUTH_PID=$!
+for i in $(seq 1 30); do curl -sf "http://127.0.0.1:$AUTH_PORT/health" >/dev/null 2>&1 && break; sleep 0.3; done
+check "无令牌访问任务 API 被拒" bash -c "! curl -sf http://127.0.0.1:$AUTH_PORT/api/tasks >/dev/null"
+check "带令牌访问任务 API 通过" curl -sf -H "Authorization: Bearer verify-secret-token" "http://127.0.0.1:$AUTH_PORT/api/tasks"
+kill "$AUTH_PID" 2>/dev/null
 
 say "全仓密钥/邮箱扫描（排除 .git 与视频虚拟环境）："
 SCAN="$(grep -RInE --exclude-dir=.git --exclude-dir=.venv-video --exclude-dir=node_modules \

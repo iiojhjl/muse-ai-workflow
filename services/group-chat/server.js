@@ -24,6 +24,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { TaskStore, STATUS_LABEL, httpError } = require('./tasks');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const HOST_NAME = process.env.HOST_NAME || 'Muse';
@@ -35,6 +36,10 @@ const MODEL_TIMEOUT_MS = parseInt(process.env.MODEL_TIMEOUT_MS || '120000', 10);
 // 工具桥工作目录（白名单根）：默认仓库根，成员工具只能读写此目录内文件。
 const TOOL_ROOT = path.resolve(process.env.TOOL_WORKSPACE || path.join(__dirname, '..', '..'));
 // 被上游拦截/失败的退避重试间隔（毫秒）：默认 1→2→5→10 分钟，可用环境变量覆盖（自检用）。
+const TASK_DB = process.env.TASK_DB || path.join(__dirname, 'data', 'tasks.db');
+// 可选访问令牌：设了 ACCESS_TOKEN 后 /api/* 与 /ws 需带 Bearer 或 ?token=；
+// 未设时只应在本地回环/内网使用（部署公网务必设置并走 HTTPS 反代，见 docs/task-system.md）。
+const ACCESS_TOKEN = process.env.ACCESS_TOKEN || '';
 const RETRY_BACKOFF_MS = (process.env.RETRY_BACKOFF_MS || '60000,120000,300000,600000')
   .split(',').map((x) => parseInt(x, 10)).filter((x) => x > 0);
 
@@ -47,6 +52,31 @@ const MEMBER_META = {
   Qwen: { color: '#6c3ce9', emoji: '🟣', role: '通用' },
 };
 const ALIASES = { ChatGPT: 'GPT', 群主: HOST_NAME, Muse: HOST_NAME, 豆包: 'Doubao', 千问: 'Qwen' };
+
+/* 组织结构可配置：ORG_JSON 环境变量或 ORG_CONFIG 文件（JSON 数组），
+ * 每项 {name, role, skills:[], coordinator:bool}。分工不固定绑定模型，
+ * 换模型只改 MEMBER_<NAME>_* 接入配置。默认 Muse 为总协调员。 */
+function loadOrg() {
+  let raw = process.env.ORG_JSON || '';
+  if (!raw && process.env.ORG_CONFIG) {
+    try { raw = fs.readFileSync(process.env.ORG_CONFIG, 'utf8'); } catch { raw = ''; }
+  }
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length) return parsed;
+    } catch { console.error('[org] ORG 配置 JSON 解析失败，使用默认组织'); }
+  }
+  return allSpeakers().map((name) => ({
+    name,
+    role: name === HOST_NAME ? '总协调员' : (MEMBER_META[name] || {}).role || '成员',
+    skills: name === HOST_NAME ? ['拆解任务', '选模型', '监督进度', '汇总审批'] : [],
+    coordinator: name === HOST_NAME,
+  }));
+}
+let ORG = null; // loadDb 后初始化（依赖 MEMBERS/HOST_NAME 已就绪，模块顶层即可）
+ORG = loadOrg();
+function orgOf(name) { return ORG.find((o) => o.name === name) || { name, role: '成员', skills: [], coordinator: false }; }
 
 function memberConfig(name) {
   const key = name.toUpperCase().replace(/[^A-Z0-9]/g, '_');
@@ -202,6 +232,39 @@ async function callModel(d, member, instruction) {
       const text = data?.choices?.[0]?.message?.content;
       if (!text) throw new Error('上游返回空内容');
       return text;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
+}
+
+/* 独立提示词调用（任务执行/交叉审核复用同一模型通道；演示模式如实标注）。 */
+async function callMember(member, prompt) {
+  const cfg = memberConfig(member);
+  if (!cfg.configured) {
+    return { demo: true, text: `（演示模式，未配置 ${member} 的模型接口）${member} 已收到任务并完成演示产出。` +
+      `配置 MEMBER_${member.toUpperCase()}_BASE / _MODEL 后这里将是真实模型产出。任务要求摘录：${prompt.slice(0, 200)}` };
+  }
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), MODEL_TIMEOUT_MS);
+      const res = await fetch(`${cfg.base}/chat/completions`, {
+        method: 'POST', signal: ctrl.signal,
+        headers: { 'Content-Type': 'application/json',
+          ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}) },
+        body: JSON.stringify({ model: cfg.model, stream: false,
+          messages: [{ role: 'user', content: prompt }] }),
+      });
+      clearTimeout(timer);
+      if (!res.ok) throw new Error(`上游 HTTP ${res.status}`);
+      const data = await res.json();
+      const text = data?.choices?.[0]?.message?.content;
+      if (!text) throw new Error('上游返回空内容');
+      return { demo: false, text };
     } catch (err) {
       lastErr = err;
       if (attempt < 2) await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
@@ -484,10 +547,14 @@ function wsSend(socket, text) {
   }
   socket.write(Buffer.concat([header, payload]));
 }
+const sseClients = new Set();
 function broadcast(obj) {
   const text = JSON.stringify(obj);
   for (const socket of clients) {
     try { wsSend(socket, text); } catch { clients.delete(socket); }
+  }
+  for (const res of sseClients) {
+    try { res.write(`data: ${text}\n\n`); } catch { sseClients.delete(res); }
   }
 }
 function handleWs(socket) {
@@ -534,6 +601,104 @@ function handleWs(socket) {
   socket.on('error', () => clients.delete(socket));
 }
 
+/* ---------------- 统一任务系统（v0.4） ----------------
+ * 任务存服务端 SQLite（回退 JSON 并明说），群聊/看板/3D/手机同一份数据；
+ * 变更经 SSE（/api/events）+ WS 实时推送，断线重连先发全量快照再增量。 */
+let taskStore = null;
+function emitTask(task, action) {
+  broadcast({ type: 'task', action, task });
+}
+function taskPrompt(task, member) {
+  const deps = task.dependsOn.map((id) => taskStore.get(id)).filter(Boolean)
+    .map((t) => `- 前置「${t.title}」交付物：${(t.deliverables[t.deliverables.length - 1] || {}).summary || '（无）'}`)
+    .join('\n');
+  return [
+    `你是 AI 公司成员「${member}」（${orgOf(member).role}）。请执行任务并提交实际成果。`,
+    `任务：${task.title}`,
+    task.goal ? `目标：${task.goal}` : '',
+    deps ? `依赖接力（前置成果）：\n${deps}` : '',
+    '要求：给出可核验的产出（代码/文本/结论），并在末尾用「证据：」一行列明文件路径、命令输出或链接。',
+    '不要只表态；做不到就明确说卡在哪。',
+  ].filter(Boolean).join('\n');
+}
+const executing = new Set(); // 正在执行的任务 id，防重复执行
+async function executeTask(task, actor) {
+  if (executing.has(task.id)) throw httpError(409, '任务正在执行中，重复提交不重复执行');
+  if (!['todo', 'doing', 'blocked', 'failed'].includes(task.status)) {
+    throw httpError(409, `当前状态${STATUS_LABEL[task.status]}不能执行`);
+  }
+  const member = task.assignee || HOST_NAME;
+  const gate = taskStore.budgetGate(task);
+  if (gate) {
+    if (task.status !== 'blocked') taskStore.transition(task, 'blocked', { actor: '系统', reason: gate });
+    emitTask(task, 'blocked');
+    throw httpError(409, gate);
+  }
+  if (task.status !== 'doing') {
+    taskStore.transition(task, 'doing', { actor, reason: `派给 ${member} 执行` });
+  }
+  executing.add(task.id);
+  task.roundsUsed++;
+  taskStore.log(task, '系统', `第 ${task.roundsUsed}/${task.budget.maxRounds} 轮执行开始（${member}）`);
+  taskStore.touch(task);
+  emitTask(task, 'executing');
+  broadcast({ type: 'typing', discussionId: task.discussionId, member, taskId: task.id });
+  try {
+    const { demo, text } = await callMember(member, taskPrompt(task, member));
+    const evidenceMatch = text.match(/证据[:：]\s*(.+)/);
+    const item = taskStore.deliver(task, {
+      summary: text,
+      evidence: evidenceMatch ? evidenceMatch[1].slice(0, 500)
+        : (demo ? '演示模式产出（未配置模型接口），无真实证据' : '模型产出文本（见交付物全文）'),
+      demo,
+    }, member);
+    emitTask(task, 'delivered');
+    broadcast({ type: 'typing-done', discussionId: task.discussionId, member, taskId: task.id });
+    // 交叉审核：指派了审核员则自动请其审核（意见入审批记录，不代替老板审批）
+    if (task.reviewer && task.reviewer !== member) {
+      runCrossReview(task).catch((err) => console.error('cross-review error', err.message));
+    }
+    return item;
+  } catch (err) {
+    task.retriesUsed++;
+    const exhausted = task.retriesUsed > task.budget.maxRetries;
+    taskStore.transition(task, exhausted ? 'failed' : 'blocked', {
+      actor: '系统',
+      reason: `${member} 执行失败（${err.message}），重试 ${task.retriesUsed}/${task.budget.maxRetries}` +
+        (exhausted ? '，已达上限进失败，任务保留不丢失' : '，进阻塞等待重试'),
+    });
+    emitTask(task, exhausted ? 'failed' : 'blocked');
+    broadcast({ type: 'typing-done', discussionId: task.discussionId, member, taskId: task.id });
+    throw err;
+  } finally {
+    executing.delete(task.id);
+  }
+}
+async function runCrossReview(task) {
+  const reviewer = task.reviewer;
+  const latest = task.deliverables[task.deliverables.length - 1];
+  const { demo, text } = await callMember(reviewer,
+    `你是审核员「${reviewer}」，交叉审核任务「${task.title}」的交付物，只挑问题不重做。\n` +
+    `交付物：${latest ? latest.summary.slice(0, 6000) : '（无）'}\n证据：${latest ? latest.evidence : ''}\n` +
+    '给出审核意见与结论（通过/需修改），指出具体问题。');
+  taskStore.crossReview(task, { opinion: text, verdict: 'comment', demo }, reviewer);
+  emitTask(task, 'cross-review');
+}
+/** 依赖接力：任务交付后，autoStart 且前置全交付的下游自动开工（并行互不阻塞）。 */
+function relayDependents(doneTask) {
+  for (const t of taskStore.list()) {
+    if (t.autoStart && t.status === 'todo' && t.dependsOn.includes(doneTask.id)
+        && taskStore.unmetDeps(t).length === 0) {
+      executeTask(t, '系统（依赖接力）').catch((err) => console.error('relay error', err.message));
+    }
+  }
+}
+function authorized(req, url) {
+  if (!ACCESS_TOKEN) return true;
+  const header = req.headers.authorization || '';
+  return header === `Bearer ${ACCESS_TOKEN}` || url.searchParams.get('token') === ACCESS_TOKEN;
+}
+
 /* ---------------- HTTP ---------------- */
 const indexHtml = fs.readFileSync(path.join(__dirname, 'public', 'index.html'));
 function sendJson(res, code, obj) {
@@ -553,6 +718,7 @@ function membersPayload() {
     const meta = MEMBER_META[name] || { color: '#888888', emoji: '🤖', role: '成员' };
     return {
       name, ...meta, isHost: name === HOST_NAME,
+      orgRole: orgOf(name).role, skills: orgOf(name).skills, coordinator: orgOf(name).coordinator,
       status: cfg.configured ? 'configured' : 'demo',
       model: cfg.configured ? cfg.model : null,
     };
@@ -562,13 +728,130 @@ function membersPayload() {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname;
+  // 3D 页（8080）跨源读任务 API/SSE；令牌仍由 ACCESS_TOKEN 把关
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Idempotency-Key');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   try {
+    if (p.startsWith('/api/') && !authorized(req, url)) {
+      return sendJson(res, 401, { error: '未授权：需带 ACCESS_TOKEN（Authorization: Bearer 或 ?token=）' });
+    }
     if (p === '/health') {
       return sendJson(res, 200, {
         ok: true, service: 'group-chat', host: HOST_NAME, members: MEMBERS,
         discussions: db.discussions.length,
         configured: membersPayload().filter((m) => m.status === 'configured').map((m) => m.name),
+        tasks: { backend: taskStore ? taskStore.backend : 'uninitialized',
+                 count: taskStore ? taskStore.list().length : 0 },
+        authRequired: Boolean(ACCESS_TOKEN),
       });
+    }
+    if (p === '/api/org' && req.method === 'GET') {
+      return sendJson(res, 200, { org: ORG, members: membersPayload() });
+    }
+    if (p === '/api/events' && req.method === 'GET') {
+      // SSE：连接即发全量快照（断线重连自动再同步），之后增量推送
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+      res.write(`data: ${JSON.stringify({ type: 'snapshot', tasks: taskStore.list(), members: membersPayload() })}\n\n`);
+      sseClients.add(res);
+      const heartbeat = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* closed */ } }, 25000);
+      req.on('close', () => { clearInterval(heartbeat); sseClients.delete(res); });
+      return;
+    }
+    if (p === '/api/tasks' && req.method === 'GET') {
+      const status = url.searchParams.get('status');
+      const tasks = taskStore.list().filter((t) => !status || t.status === status);
+      return sendJson(res, 200, { tasks, backend: taskStore.backend });
+    }
+    if (p === '/api/tasks' && req.method === 'POST') {
+      const body = await readBody(req);
+      const key = req.headers['idempotency-key'] || body.idempotencyKey;
+      const seen = taskStore.seenKey(key && 'create:' + key);
+      if (seen) return sendJson(res, 200, { task: taskStore.get(seen.taskId), idempotent: true });
+      const task = taskStore.create(body, body.actor);
+      taskStore.rememberKey(key && 'create:' + key, { taskId: task.id, action: 'create' });
+      emitTask(task, 'created');
+      return sendJson(res, 201, { task });
+    }
+    const km = p.match(/^\/api\/tasks\/([A-Za-z0-9_-]+)(\/(transition|deliver|approve|reject|review|cross-review|execute|log))?$/);
+    if (km) {
+      const task = taskStore.get(km[1]);
+      if (!task) return sendJson(res, 404, { error: 'task not found' });
+      const action = km[3];
+      if (!action && req.method === 'GET') return sendJson(res, 200, { task });
+      if (!action && req.method === 'PATCH') {
+        const body = await readBody(req);
+        for (const field of ['title', 'goal', 'assignee', 'reviewer', 'priority', 'dueAt', 'autoStart']) {
+          if (body[field] !== undefined) task[field] = body[field];
+        }
+        if (Array.isArray(body.collaborators)) task.collaborators = body.collaborators.map(String);
+        if (Array.isArray(body.dependsOn)) {
+          for (const dep of body.dependsOn) {
+            if (!taskStore.get(dep)) return sendJson(res, 400, { error: `前置任务不存在：${dep}` });
+            if (dep === task.id) return sendJson(res, 400, { error: '任务不能依赖自己' });
+          }
+          task.dependsOn = body.dependsOn.map(String);
+        }
+        if (body.maxRounds) task.budget.maxRounds = Math.max(1, Number(body.maxRounds));
+        if (body.maxRetries !== undefined) task.budget.maxRetries = Math.max(0, Number(body.maxRetries));
+        taskStore.log(task, body.actor, '更新任务字段');
+        taskStore.touch(task); emitTask(task, 'updated');
+        return sendJson(res, 200, { task });
+      }
+      if (action && req.method === 'POST') {
+        const body = await readBody(req);
+        const actor = body.actor || body.by;
+        try {
+          if (action === 'transition') {
+            taskStore.transition(task, body.to, { actor, reason: body.reason, force: body.force });
+            emitTask(task, 'transition');
+            return sendJson(res, 200, { task });
+          }
+          if (action === 'deliver') {
+            const key = req.headers['idempotency-key'] || body.idempotencyKey;
+            const seen = taskStore.seenKey(key && 'deliver:' + key);
+            if (seen) return sendJson(res, 200, { task, idempotent: true });
+            taskStore.deliver(task, body, actor);
+            taskStore.rememberKey(key && 'deliver:' + key, { taskId: task.id, action: 'deliver' });
+            emitTask(task, 'delivered');
+            return sendJson(res, 200, { task });
+          }
+          if (action === 'approve' || action === 'reject') {
+            taskStore.approve(task, { verdict: action, note: body.note }, actor);
+            emitTask(task, action === 'approve' ? 'approved' : 'rejected');
+            if (action === 'approve') relayDependents(task);
+            return sendJson(res, 200, { task });
+          }
+          if (action === 'review') {
+            taskStore.crossReview(task, body, actor);
+            emitTask(task, 'cross-review');
+            return sendJson(res, 200, { task });
+          }
+          if (action === 'cross-review') {
+            if (!task.reviewer) return sendJson(res, 400, { error: '任务未指派审核员 reviewer' });
+            await runCrossReview(task);
+            return sendJson(res, 200, { task });
+          }
+          if (action === 'execute') {
+            const key = req.headers['idempotency-key'] || body.idempotencyKey;
+            const seen = taskStore.seenKey(key && 'execute:' + key);
+            if (seen) return sendJson(res, 200, { task, idempotent: true });
+            taskStore.rememberKey(key && 'execute:' + key, { taskId: task.id, action: 'execute' });
+            await executeTask(task, actor);
+            return sendJson(res, 200, { task });
+          }
+          if (action === 'log') {
+            if (!body.text) return sendJson(res, 400, { error: 'text required' });
+            taskStore.log(task, actor, body.text);
+            taskStore.touch(task); emitTask(task, 'log');
+            return sendJson(res, 200, { task });
+          }
+        } catch (err) {
+          return sendJson(res, err.statusCode || 500, { error: err.message, task });
+        }
+      }
     }
     if (p === '/api/members') return sendJson(res, 200, { host: HOST_NAME, members: membersPayload() });
     if (p === '/api/discussions' && req.method === 'GET') {
@@ -689,7 +972,7 @@ const server = http.createServer(async (req, res) => {
 
 server.on('upgrade', (req, socket) => {
   const url = new URL(req.url, 'http://localhost');
-  if (url.pathname !== '/ws' || !req.headers['sec-websocket-key']) { socket.destroy(); return; }
+  if (url.pathname !== '/ws' || !req.headers['sec-websocket-key'] || !authorized(req, url)) { socket.destroy(); return; }
   socket.write([
     'HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade',
     `Sec-WebSocket-Accept: ${wsAccept(req.headers['sec-websocket-key'])}`, '', '',
@@ -698,7 +981,10 @@ server.on('upgrade', (req, socket) => {
 });
 
 loadDb();
+taskStore = new TaskStore(TASK_DB);
 server.listen(PORT, '0.0.0.0', () => {
+  console.log(`[tasks] backend=${taskStore.backend} db=${TASK_DB} tasks=${taskStore.list().length}` +
+    (ACCESS_TOKEN ? ' auth=on' : ' auth=off（未设 ACCESS_TOKEN，仅限本地/内网）'));
   const configured = membersPayload().filter((x) => x.status === 'configured').map((x) => x.name);
   console.log(`group-chat listening on :${PORT} host=${HOST_NAME} members=${MEMBERS.join('/')} ` +
     `configured=${configured.join(',') || 'none(demo)'} data=${DATA_FILE}`);

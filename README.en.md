@@ -152,14 +152,16 @@ Included since v0.3: member tool bridge (read-only tools auto-run with an
 in-chat audit trail; `write_file` goes through an approval queue and is really
 written after approval), queued backoff retries when upstreams block
 (1→2→5→10 min, merged per member), and a task board in the 3D page
-(todo/doing/review/done, CEO dispatch form, approve/reject, localStorage).
+(server-side SQLite task system: cross-device SSE sync, dependency relay,
+cross-review, budget gates, idempotency, access-token auth; 3D staff state
+driven by real tasks, no fake progress percentages).
 Code is synced to this repo at every major release.
 
 Honest differences (author's workspace keeps iterating; still not included):
 
 | Author's workspace | This repo |
 |---|---|
-| Gantt, hiring, performance, permissions/budgets | Not included (task board + dispatch + approvals included) |
+| Gantt, hiring, performance reviews | Not included (task system, board, approvals, budget gates included) |
 | Deep chat↔task linkage (speech-to-task writeback, closing reports) | Not included (chat and board coexist; linkage is manual) |
 | WeChat push channel (third-party bridge) | Not included; bring your own |
 | Tool-bridge hardening (patch_file, encoded-credential gate) | Basic version (3 read tools + write approval + credential-path refusal) |
