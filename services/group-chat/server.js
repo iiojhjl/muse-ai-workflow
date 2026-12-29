@@ -241,7 +241,7 @@ async function callModel(d, member, instruction) {
 }
 
 /* 独立提示词调用（任务执行/交叉审核复用同一模型通道；演示模式如实标注）。 */
-async function callMember(member, prompt) {
+async function callMember(member, prompt, externalSignal) {
   const cfg = memberConfig(member);
   if (!cfg.configured) {
     return { demo: true, text: `（演示模式，未配置 ${member} 的模型接口）${member} 已收到任务并完成演示产出。` +
@@ -249,23 +249,34 @@ async function callMember(member, prompt) {
   }
   let lastErr;
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (externalSignal && externalSignal.aborted) {
+      const e = new Error('已取消'); e.name = 'AbortError'; throw e;
+    }
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), MODEL_TIMEOUT_MS);
-      const res = await fetch(`${cfg.base}/chat/completions`, {
-        method: 'POST', signal: ctrl.signal,
-        headers: { 'Content-Type': 'application/json',
-          ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}) },
-        body: JSON.stringify({ model: cfg.model, stream: false,
-          messages: [{ role: 'user', content: prompt }] }),
-      });
-      clearTimeout(timer);
+      const onAbort = () => ctrl.abort();
+      if (externalSignal) externalSignal.addEventListener('abort', onAbort, { once: true });
+      let res;
+      try {
+        res = await fetch(`${cfg.base}/chat/completions`, {
+          method: 'POST', signal: ctrl.signal,
+          headers: { 'Content-Type': 'application/json',
+            ...(cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {}) },
+          body: JSON.stringify({ model: cfg.model, stream: false,
+            messages: [{ role: 'user', content: prompt }] }),
+        });
+      } finally {
+        clearTimeout(timer);
+        if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
+      }
       if (!res.ok) throw new Error(`上游 HTTP ${res.status}`);
       const data = await res.json();
       const text = data?.choices?.[0]?.message?.content;
       if (!text) throw new Error('上游返回空内容');
       return { demo: false, text };
     } catch (err) {
+      if (externalSignal && externalSignal.aborted) throw err; // 取消不重试、不再耗额度
       lastErr = err;
       if (attempt < 2) await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
     }
@@ -429,6 +440,26 @@ function execReadTool(tool, args) {
       .map((line, i) => (line.includes(query) ? `${args.path}:${i + 1}: ${line.trim()}` : ''))
       .filter(Boolean).slice(0, 50).join('\n') || '（无命中）';
     return hits.join('\n') || '（无命中）';
+  }
+  if (tool === 'run_verify') {
+    // 程序验证（v0.4.1）：只跑白名单命令，真实退出码+输出入交付记录。
+    const cmd = String(args.command || '').trim();
+    const { execFileSync } = require('child_process');
+    let argv = null;
+    if (cmd === 'git status') argv = ['git', ['status', '--short']];
+    else if (cmd === 'git log') argv = ['git', ['log', '--oneline', '-5']];
+    else {
+      const m = cmd.match(/^node --check ([\w./-]+)$/);
+      if (m) { resolveToolPath(m[1]); argv = ['node', ['--check', m[1]]]; }
+    }
+    if (!argv) throw new Error('run_verify 只允许白名单：git status / git log / node --check <工作目录内文件>');
+    try {
+      const out = execFileSync(argv[0], argv[1],
+        { cwd: TOOL_ROOT, timeout: 30000, encoding: 'utf8', maxBuffer: 1024 * 1024 });
+      return `$ ${cmd}\nexit 0\n${out.slice(0, 4000) || '（无输出）'}`;
+    } catch (err) {
+      return `$ ${cmd}\nexit ${err.status ?? '?'}\n${String(err.stdout || '')}${String(err.stderr || '')}`.slice(0, 4000);
+    }
   }
   throw new Error('未知只读工具：' + tool);
 }
@@ -618,10 +649,21 @@ function taskPrompt(task, member) {
     task.goal ? `目标：${task.goal}` : '',
     deps ? `依赖接力（前置成果）：\n${deps}` : '',
     '要求：给出可核验的产出（代码/文本/结论），并在末尾用「证据：」一行列明文件路径、命令输出或链接。',
+    '工具桥：需要看/验文件时输出 ```tool 块，JSON 形如 {"tool":"read_file","args":{"path":"README.md"}}；',
+    '只读工具 list_dir/read_file/search_text/run_verify（白名单命令）真执行并记录进交付物；',
+    'write_file 进审批队列，批准前不写入。模型自述证据不等于程序验证，没跑工具就如实说。',
     '不要只表态；做不到就明确说卡在哪。',
   ].filter(Boolean).join('\n');
 }
-const executing = new Set(); // 正在执行的任务 id，防重复执行
+const executing = new Map(); // taskId -> {ctrl, gen} 在途执行注册表（防重复执行 + 取消真中断）
+let execGenSeq = 0;
+/** 取消在途执行：abort 模型请求，旧返回靠代次号守卫不得覆盖新状态（v0.4.1）。 */
+function cancelExecution(taskId) {
+  const entry = executing.get(taskId);
+  if (!entry) return false;
+  entry.ctrl.abort();
+  return true;
+}
 async function executeTask(task, actor) {
   if (executing.has(task.id)) throw httpError(409, '任务正在执行中，重复提交不重复执行');
   if (!['todo', 'doing', 'blocked', 'failed'].includes(task.status)) {
@@ -637,41 +679,107 @@ async function executeTask(task, actor) {
   if (task.status !== 'doing') {
     taskStore.transition(task, 'doing', { actor, reason: `派给 ${member} 执行` });
   }
-  executing.add(task.id);
+  const ctrl = new AbortController();
+  const gen = ++execGenSeq;
+  executing.set(task.id, { ctrl, gen });
   task.roundsUsed++;
   taskStore.log(task, '系统', `第 ${task.roundsUsed}/${task.budget.maxRounds} 轮执行开始（${member}）`);
   taskStore.touch(task);
   emitTask(task, 'executing');
   broadcast({ type: 'typing', discussionId: task.discussionId, member, taskId: task.id });
+  // 代次守卫：取消/新一轮执行后，旧请求返回不得覆盖新状态
+  const stale = () => ctrl.signal.aborted || !executing.has(task.id)
+    || executing.get(task.id).gen !== gen || task.status === 'cancelled';
+  const toolRecords = [];
   try {
-    const { demo, text } = await callMember(member, taskPrompt(task, member));
+    let prompt = taskPrompt(task, member);
+    let demo = false;
+    let text = '';
+    for (let round = 0; round < 3; round++) {
+      const r = await callMember(member, prompt, ctrl.signal);
+      if (stale()) throw Object.assign(new Error('执行已取消，旧返回不覆盖新状态'), { name: 'AbortError' });
+      demo = r.demo; text = r.text;
+      // 工具桥：成员 tool 块真执行，记录进交付物（程序验证，非模型自述）
+      const blocks = [...String(text).matchAll(/```tool\s*\n?([\s\S]*?)```/g)].slice(0, 4);
+      if (!blocks.length) break;
+      const results = [];
+      for (const b of blocks) {
+        let call;
+        try { call = JSON.parse(b[1].trim()); } catch {
+          toolRecords.push({ tool: '(解析失败)', ok: false, output: 'tool 块 JSON 解析失败，已打回', at: new Date().toISOString() });
+          results.push('tool 块 JSON 解析失败，请按 {"tool":"read_file","args":{"path":"..."}} 格式重发。');
+          continue;
+        }
+        const tool = call.tool || call.name;
+        const args = call.args || call.arguments || {};
+        try {
+          if (tool === 'write_file') {
+            const d = task.discussionId ? getDiscussion(task.discussionId) : null;
+            const req = requestWrite(d, member, args);
+            toolRecords.push({ tool, args: { path: args.path }, ok: true, pendingApproval: true,
+              requestId: req.id, output: `write_file ${req.path} 已进审批队列 #${req.id}，批准前未写入`,
+              at: new Date().toISOString() });
+            results.push(`write_file ${req.path} 已进审批队列 #${req.id}（批准前未写入）`);
+          } else {
+            const out = execReadTool(tool, args);
+            toolRecords.push({ tool, args, ok: true, output: out.slice(0, 4000), at: new Date().toISOString() });
+            results.push(`${tool} 真实执行结果：\n${out.slice(0, 4000)}`);
+          }
+        } catch (err) {
+          toolRecords.push({ tool, args, ok: false, output: err.message, at: new Date().toISOString() });
+          results.push(`${tool} 执行失败：${err.message}`);
+        }
+      }
+      taskStore.log(task, '工具桥', `第 ${round + 1} 轮工具执行 ${blocks.length} 件，结果回喂成员`);
+      taskStore.touch(task); emitTask(task, 'tool');
+      if (round === 2) break;
+      prompt = '工具桥已真实执行，结果如下（程序输出，不是你的自述）。请据此给最终产出，' +
+        '末尾用「证据：」一行列明依据；如需再查文件可继续输出 tool 块。\n' + results.join('\n');
+    }
+    if (stale()) throw Object.assign(new Error('执行已取消，旧返回不覆盖新状态'), { name: 'AbortError' });
     const evidenceMatch = text.match(/证据[:：]\s*(.+)/);
+    const claimed = evidenceMatch ? evidenceMatch[1].slice(0, 500)
+      : (demo ? '演示模式产出（未配置模型接口），无真实证据' : '模型产出文本（见交付物全文）');
+    const verified = toolRecords.some((r) => r.ok && !r.pendingApproval);
     const item = taskStore.deliver(task, {
       summary: text,
-      evidence: evidenceMatch ? evidenceMatch[1].slice(0, 500)
-        : (demo ? '演示模式产出（未配置模型接口），无真实证据' : '模型产出文本（见交付物全文）'),
+      evidence: claimed,
+      claimedEvidence: claimed,
+      programEvidence: verified
+        ? toolRecords.filter((r) => r.ok).map((r) => `${r.tool}: ${r.output.split('\n')[0]}`).join('；').slice(0, 1000)
+        : '未经程序验证：本次执行无成功工具记录，证据仅为模型自述',
+      toolRecords,
+      verified,
       demo,
     }, member);
     emitTask(task, 'delivered');
     broadcast({ type: 'typing-done', discussionId: task.discussionId, member, taskId: task.id });
-    // 交叉审核：指派了审核员则自动请其审核（意见入审批记录，不代替老板审批）
     if (task.reviewer && task.reviewer !== member) {
       runCrossReview(task).catch((err) => console.error('cross-review error', err.message));
     }
     return item;
   } catch (err) {
+    broadcast({ type: 'typing-done', discussionId: task.discussionId, member, taskId: task.id });
+    if (err.name === 'AbortError' || ctrl.signal.aborted) {
+      // 取消：状态已由取消方定版，这里只留痕，绝不覆盖
+      taskStore.log(task, '系统', '在途模型请求已中断（取消），旧返回未覆盖新状态，额度不再消耗');
+      taskStore.touch(task); emitTask(task, 'cancelled');
+      throw httpError(409, '任务执行已取消');
+    }
     task.retriesUsed++;
     const exhausted = task.retriesUsed > task.budget.maxRetries;
-    taskStore.transition(task, exhausted ? 'failed' : 'blocked', {
-      actor: '系统',
-      reason: `${member} 执行失败（${err.message}），重试 ${task.retriesUsed}/${task.budget.maxRetries}` +
-        (exhausted ? '，已达上限进失败，任务保留不丢失' : '，进阻塞等待重试'),
-    });
+    if (task.status === 'doing') {
+      taskStore.transition(task, exhausted ? 'failed' : 'blocked', {
+        actor: '系统',
+        reason: `${member} 执行失败（${err.message}），重试 ${task.retriesUsed}/${task.budget.maxRetries}` +
+          (exhausted ? '，已达上限进失败，任务保留不丢失' : '，进阻塞等待重试'),
+      });
+    }
     emitTask(task, exhausted ? 'failed' : 'blocked');
-    broadcast({ type: 'typing-done', discussionId: task.discussionId, member, taskId: task.id });
     throw err;
   } finally {
-    executing.delete(task.id);
+    const entry = executing.get(task.id);
+    if (entry && entry.gen === gen) executing.delete(task.id);
   }
 }
 async function runCrossReview(task) {
@@ -806,6 +914,10 @@ const server = http.createServer(async (req, res) => {
         try {
           if (action === 'transition') {
             taskStore.transition(task, body.to, { actor, reason: body.reason, force: body.force });
+            if (body.to === 'cancelled' && cancelExecution(task.id)) {
+              taskStore.log(task, '系统', '取消已触发：中断在途模型请求（AbortController）');
+              taskStore.touch(task);
+            }
             emitTask(task, 'transition');
             return sendJson(res, 200, { task });
           }

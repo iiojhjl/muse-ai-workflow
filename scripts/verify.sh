@@ -120,6 +120,13 @@ check "无令牌访问任务 API 被拒" bash -c "! curl -sf http://127.0.0.1:$A
 check "带令牌访问任务 API 通过" curl -sf -H "Authorization: Bearer verify-secret-token" "http://127.0.0.1:$AUTH_PORT/api/tasks"
 kill "$AUTH_PID" 2>/dev/null
 
+say "v0.4.1 稳定性补丁验收（路由鉴权/取消中断/工具证据/迁移不丢）："
+if node scripts/v041-check.js; then
+  say "PASS v0.4.1 检查"
+else
+  say "FAIL v0.4.1 检查"; FAIL=1
+fi
+
 say "全仓密钥/邮箱扫描（排除 .git 与视频虚拟环境）："
 SCAN="$(grep -RInE --exclude-dir=.git --exclude-dir=.venv-video --exclude-dir=node_modules \
   -e 'sk-[A-Za-z0-9]{16,}' -e 'ghp_[A-Za-z0-9]{16,}' -e 'github_pat_[A-Za-z0-9_]{16,}' \

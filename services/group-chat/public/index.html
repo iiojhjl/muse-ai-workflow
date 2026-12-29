@@ -120,8 +120,22 @@ let rendered = new Map(); // messageId -> element
 let oldestId = null, newestId = 0, quoteId = null, quoteText = '';
 const memberByName = (n) => members.find((m) => m.name === n);
 
-async function api(path, opts) {
-  const res = await fetch(path, opts);
+/* 访问令牌（v0.4.1 统一口径）：URL ?token= 首次带入后存 sessionStorage，
+ * fetch 带 Authorization: Bearer，WebSocket 带 ?token=（WS 不能设请求头）。
+ * 401 时弹输入框填令牌并重试一次；与 3D 页同一套。 */
+let accessToken = new URLSearchParams(location.search).get('token')
+  || sessionStorage.getItem('access-token') || '';
+if (accessToken) sessionStorage.setItem('access-token', accessToken);
+function askToken() {
+  const v = prompt('服务端已启用访问令牌，请输入 ACCESS_TOKEN');
+  if (v) { accessToken = v.trim(); sessionStorage.setItem('access-token', accessToken); }
+  return accessToken;
+}
+async function api(path, opts = {}, retried) {
+  const headers = { ...(opts.headers || {}),
+    ...(accessToken ? { Authorization: 'Bearer ' + accessToken } : {}) };
+  const res = await fetch(path, { ...opts, headers });
+  if (res.status === 401 && !retried && askToken()) return api(path, opts, true);
   if (!res.ok) throw new Error(path + ' HTTP ' + res.status);
   return res.json();
 }
@@ -288,7 +302,8 @@ $('input').addEventListener('keydown', (e) => {
 });
 let ws = null;
 function connectWs() {
-  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws'
+    + (accessToken ? '?token=' + encodeURIComponent(accessToken) : ''));
   ws.onmessage = (ev) => {
     const data = JSON.parse(ev.data);
     if (data.type === 'message' && data.message.discussionId === currentId) {

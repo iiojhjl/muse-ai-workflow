@@ -113,8 +113,11 @@
   OrbitControls.js 下载到本目录并改 importmap 指向本地文件。群聊面板不受影响。</div>
 
 <script>
-  // 群聊地址：默认同机 3000 端口；部署时可用 ?chat=https://example.com/chat/ 覆盖
-  const chatUrl = new URLSearchParams(location.search).get('chat')
+  // 统一路由口径（v0.4.1）：公网单域名 / = 3D、/chat/ = 群聊页、/api/ + /ws = 后端，
+  // API 一律同源请求 /api/...；本地 compose 直连（3D 在 8080）时后端在同机 3000。
+  // ?chat= 仍可覆盖群聊页地址（跨域部署时 API 跟随其 origin）。
+  const chatOverride = new URLSearchParams(location.search).get('chat');
+  const chatUrl = chatOverride
     || (location.port === '8080' ? location.protocol + '//' + location.hostname + ':3000/' : '/chat/');
   const panel = document.getElementById('chatPanel');
   const frame = document.getElementById('chatFrame');
@@ -147,16 +150,28 @@
   const STATUS_LABEL = { todo:'待执行', doing:'执行中', blocked:'阻塞', review:'待审批',
                          done:'已交付', failed:'失败', cancelled:'取消' };
   const boardPanel = document.getElementById('boardPanel');
-  const apiBase = new URL(chatUrl, location.href).origin;
-  const accessToken = new URLSearchParams(location.search).get('token') || '';
-  const authHeaders = accessToken ? { Authorization: 'Bearer ' + accessToken } : {};
+  const apiBase = chatOverride ? new URL(chatUrl, location.href).origin
+    : (location.port === '8080' ? location.protocol + '//' + location.hostname + ':3000' : '');
+  /* 访问令牌与群聊页同一套：URL ?token= -> sessionStorage；fetch 带 Bearer，
+   * SSE 带 ?token=；401 弹输入框重试。 */
+  let accessToken = new URLSearchParams(location.search).get('token')
+    || sessionStorage.getItem('access-token') || '';
+  if (accessToken) sessionStorage.setItem('access-token', accessToken);
+  function askToken() {
+    const v = prompt('服务端已启用访问令牌，请输入 ACCESS_TOKEN');
+    if (v) { accessToken = v.trim(); sessionStorage.setItem('access-token', accessToken); }
+    return accessToken;
+  }
   let tasks = [];
   const typingMembers = new Set();
   const escB = (x) => { const d = document.createElement('div'); d.textContent = x ?? ''; return d.innerHTML; };
-  async function api(path, opts = {}) {
+  async function api(path, opts = {}, retried) {
     const res = await fetch(apiBase + path, { ...opts,
-      headers: { 'Content-Type': 'application/json', ...authHeaders, ...(opts.headers || {}) } });
+      headers: { 'Content-Type': 'application/json',
+        ...(accessToken ? { Authorization: 'Bearer ' + accessToken } : {}),
+        ...(opts.headers || {}) } });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && !retried && askToken()) return api(path, opts, true);
     if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
     return data;
   }
@@ -213,7 +228,11 @@
       ' · 重试 ' + t.retriesUsed + '/' + t.budget.maxRetries + '<br>' +
       (t.deliverables.length ? '交付物：<br>' + t.deliverables.map((d) =>
         '— ' + escB(d.by) + (d.demo ? '（演示模式）' : '') + '：' + escB(d.summary.slice(0, 300)) +
-        '<br>　证据：' + escB(d.evidence)).join('<br>') + '<br>' : '') +
+        '<br>　自述证据：' + escB(d.claimedEvidence || d.evidence) +
+        '<br>　程序验证：' + escB(d.programEvidence || '未经程序验证') +
+        (d.toolRecords && d.toolRecords.length ? '<br>　工具记录：' + d.toolRecords.map((r) =>
+          escB(r.tool + (r.ok ? '✓' : '✗') + (r.pendingApproval ? '（待审批未写入）' : ''))).join('、') : '')
+        ).join('<br>') + '<br>' : '') +
       (t.approvals.length ? '审批/审核记录：<br>' + t.approvals.map((a) =>
         '— ' + escB(a.by) + ' ' + escB(a.kind === 'cross-review' ? '交叉审核' : a.verdict) +
         (a.note ? '：' + escB(a.note.slice(0, 300)) : '')).join('<br>') + '<br>' : '') +
@@ -309,13 +328,32 @@
       const btn = document.createElement('button');
       btn.textContent = '导入旧看板 ' + legacy.length + ' 个任务到服务端';
       btn.onclick = async () => {
+        // 逐条导入：确认服务端保存成功才删对应本地记录；失败保留本地可重试（v0.4.1）
+        btn.disabled = true;
+        const remaining = [];
+        const failed = [];
         for (const old of legacy) {
-          await api('/api/tasks', { method: 'POST', body: JSON.stringify({
-            title: old.title, assignee: old.owner || '',
-            idempotencyKey: 'legacy-' + old.id }) }).catch(() => {});
+          try {
+            await api('/api/tasks', { method: 'POST', body: JSON.stringify({
+              title: old.title, assignee: old.owner || '',
+              idempotencyKey: 'legacy-' + old.id }) });
+          } catch (err) {
+            remaining.push(old);
+            failed.push('「' + (old.title || old.id) + '」' + err.message);
+          }
         }
-        localStorage.removeItem('hq-tasks');
-        btn.remove(); refreshTasks();
+        if (remaining.length) {
+          localStorage.setItem('hq-tasks', JSON.stringify(remaining));
+          btn.disabled = false;
+          btn.textContent = '重试导入剩余 ' + remaining.length + ' 个旧任务';
+          alert('已导入 ' + (legacy.length - remaining.length) + ' 个，失败 ' +
+            remaining.length + ' 个已保留在本地，可重试：\n' + failed.join('\n'));
+        } else {
+          localStorage.removeItem('hq-tasks');
+          btn.remove();
+          alert('旧看板 ' + legacy.length + ' 个任务已全部导入服务端。');
+        }
+        refreshTasks();
       };
       note.appendChild(document.createTextNode(' ')); note.appendChild(btn);
     }

@@ -108,7 +108,8 @@ Before going public, follow [docs/reverse-proxy.md](docs/reverse-proxy.md) for N
 ```
 Browser ──HTTPS/WSS──▶ Nginx (80/443, the only public entry)
                          ├─ /        → 3D workspace static service (container :8080)
-                         ├─ /chat/   → AI group-chat web service (container :3000)
+                         ├─ /chat/   → AI group-chat page (container :3000)
+                         ├─ /api/    → backend API + SSE live updates (container :3000)
                          └─ /ws      → group-chat WebSocket (upgrade forwarding)
 Group chat ──HTTP──▶ Model gateway (OpenAI-compatible, bound to 127.0.0.1 only)
                        ├─ Official APIs (recommended)

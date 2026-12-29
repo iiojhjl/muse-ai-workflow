@@ -196,13 +196,20 @@ class TaskStore {
       summary: summary.slice(0, 20000),
       evidence: evidence.slice(0, 4000),
       files: Array.isArray(input.files) ? input.files.map(String).slice(0, 50) : [],
+      // 证据分开标注（v0.4.1）：模型自述 vs 程序验证（工具桥真实执行记录）
+      claimedEvidence: String(input.claimedEvidence || evidence).slice(0, 1000),
+      programEvidence: String(input.programEvidence ||
+        '未经程序验证：无工具执行记录，证据仅为提交者自述').slice(0, 2000),
+      toolRecords: Array.isArray(input.toolRecords) ? input.toolRecords.slice(0, 20) : [],
+      verified: Boolean(input.verified),
       demo: Boolean(input.demo),
       at: new Date().toISOString(),
     };
     task.deliverables.push(item);
     task.status = 'review';
     task.blockedReason = '';
-    this.log(task, item.by, `提交交付物进待审批${item.demo ? '（演示模式产出）' : ''}：${summary.slice(0, 120)}`);
+    this.log(task, item.by, `提交交付物进待审批${item.demo ? '（演示模式产出）' : ''}` +
+      `${item.verified ? '（含程序验证工具记录）' : '（未经程序验证）'}：${summary.slice(0, 120)}`);
     this.touch(task);
     return item;
   }
