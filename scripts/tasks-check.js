@@ -116,7 +116,9 @@ async function main() {
   check('交叉审核意见入审批记录', Boolean(reviewed));
 
   // 5. 审批通过归档 → 依赖接力自动开工下游
-  const approved = await post(`/api/tasks/${task.id}/approve`, { note: '验收通过' });
+  const viewed = reviewed.deliverables.at(-1);
+  const approved = await post(`/api/tasks/${task.id}/approve`,
+    { note: '验收通过', deliverableVersion: viewed.version, deliverableHash: viewed.hash });
   check('审批通过已交付', approved.data.task.status === 'done');
   let relayed = null;
   for (let i = 0; i < 20; i++) {
@@ -130,8 +132,10 @@ async function main() {
   const budgetTask = (await post('/api/tasks', {
     title: '预算闸门测试', assignee: 'GPT', maxRounds: 1,
   })).data.task;
-  await post(`/api/tasks/${budgetTask.id}/execute`, {});
-  await post(`/api/tasks/${budgetTask.id}/reject`, { note: '重做' });
+  const budgetExec = await post(`/api/tasks/${budgetTask.id}/execute`, {});
+  const bd = budgetExec.data.task.deliverables.at(-1);
+  await post(`/api/tasks/${budgetTask.id}/reject`,
+    { note: '重做', deliverableVersion: bd.version, deliverableHash: bd.hash });
   const over = await post(`/api/tasks/${budgetTask.id}/execute`, {});
   check('超最大轮次自动阻塞', over.status === 409 &&
     over.data.task.status === 'blocked' && /最大轮次/.test(over.data.task.blockedReason));

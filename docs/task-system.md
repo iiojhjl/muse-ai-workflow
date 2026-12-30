@@ -75,7 +75,7 @@
 | POST | `/api/tasks/:id/transition` | 状态迁移 `{to, reason, force}` |
 | POST | `/api/tasks/:id/execute` | 请负责人执行（预算/依赖/幂等闸门） |
 | POST | `/api/tasks/:id/deliver` | 提交交付物 `{summary, evidence, files}` |
-| POST | `/api/tasks/:id/approve` / `/reject` | 审批通过归档 / 驳回重做 |
+| POST | `/api/tasks/:id/approve` / `/reject` | 审批通过归档 / 驳回重做；必须带实际查看的 `deliverableVersion`+`deliverableHash`，缺失 400、与最新不一致 409 带当前版本（v0.4.4） |
 | POST | `/api/tasks/:id/review` / `/cross-review` | 提交审核意见 / 请审核员审核 |
 | POST | `/api/tasks/:id/log` | 追加执行日志 |
 | GET | `/api/events` | SSE 快照 + 实时事件 |

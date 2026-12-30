@@ -155,7 +155,7 @@ written after approval), queued backoff retries when upstreams block
 (1→2→5→10 min, merged per member), and a task board in the 3D page
 (server-side SQLite task system: cross-device SSE sync, dependency relay,
 cross-review, budget gates, idempotency, HttpOnly session auth,
-three-tier evidence and version-bound approvals; 3D staff state
+three-tier evidence and approvals that must submit the viewed deliverable version+hash (stale approvals rejected, refresh to re-confirm); 3D staff state
 driven by real tasks, no fake progress percentages).
 Code is synced to this repo at every major release.
 

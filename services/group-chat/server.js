@@ -1051,7 +1051,8 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 200, { task });
           }
           if (action === 'approve' || action === 'reject') {
-            taskStore.approve(task, { verdict: action, note: body.note, deliverableVersion: body.deliverableVersion }, actor);
+            taskStore.approve(task, { verdict: action, note: body.note,
+              deliverableVersion: body.deliverableVersion, deliverableHash: body.deliverableHash }, actor);
             emitTask(task, action === 'approve' ? 'approved' : 'rejected');
             if (action === 'approve') relayDependents(task);
             return sendJson(res, 200, { task });
@@ -1083,7 +1084,8 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 200, { task });
           }
         } catch (err) {
-          return sendJson(res, err.statusCode || 500, { error: err.message, task });
+          return sendJson(res, err.statusCode || 500,
+            { error: err.message, task, ...(err.extra || {}) });
         }
       }
     }

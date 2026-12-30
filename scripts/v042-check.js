@@ -111,7 +111,8 @@ async function req(port, method, p, body, token) {
     r = await req(chatPort, 'POST', `/api/tasks/${emptyId}/approve`, {}, TOKEN);
     check('无交付物批准归档被拒', r.status === 409, `got ${r.status}`);
     // 正常路径：交付后可批
-    r = await req(chatPort, 'POST', `/api/tasks/${fakeId}/approve`, {}, TOKEN);
+    r = await req(chatPort, 'POST', `/api/tasks/${fakeId}/approve`,
+      { deliverableVersion: fd.version, deliverableHash: fd.hash }, TOKEN);
     check('有交付物（成果+证据）批准通过', r.status === 200 && r.data.task.status === 'done');
 
     console.log('[v042] 3. 一次性票据与令牌不进 URL');

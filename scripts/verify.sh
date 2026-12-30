@@ -141,6 +141,13 @@ else
   say "FAIL v0.4.3 检查"; FAIL=1
 fi
 
+say "v0.4.4 审批版本强制验收（提交所看版本+哈希/双端冲突）："
+if node scripts/v044-check.js; then
+  say "PASS v0.4.4 检查"
+else
+  say "FAIL v0.4.4 检查"; FAIL=1
+fi
+
 say "全仓密钥/邮箱扫描（排除 .git 与视频虚拟环境）："
 SCAN="$(grep -RInE --exclude-dir=.git --exclude-dir=.venv-video --exclude-dir=node_modules \
   -e 'sk-[A-Za-z0-9]{16,}' -e 'ghp_[A-Za-z0-9]{16,}' -e 'github_pat_[A-Za-z0-9_]{16,}' \

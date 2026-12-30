@@ -195,9 +195,10 @@ class TaskStore {
    * 客户端手动提交时传的同名字段一律剥离覆盖，verified 恒为 false（v0.4.2）。
    */
   deliver(task, input, actor, serverEvidence) {
-    if (!['doing', 'blocked'].includes(task.status)) {
-      throw httpError(409, `只有执行中/阻塞的任务能提交交付物，当前是${STATUS_LABEL[task.status]}`);
+    if (!['doing', 'blocked', 'review'].includes(task.status)) {
+      throw httpError(409, `只有执行中/阻塞/待审批的任务能提交交付物，当前是${STATUS_LABEL[task.status]}`);
     }
+    // 待审批时重交交付物 = 新版本取代旧版本（v0.4.4）：他人手里旧版本的审批随即失效
     const summary = String(input.summary || '').trim();
     const evidence = String(input.evidence || '').trim();
     if (!summary || !evidence) {
@@ -248,10 +249,26 @@ class TaskStore {
       }
     }
     const latest = task.deliverables[task.deliverables.length - 1];
-    if (input.deliverableVersion !== undefined && latest
-        && Number(input.deliverableVersion) !== latest.version) {
+    // 审批必须提交用户实际查看的版本及哈希（v0.4.4）：缺失 400、与最新不一致 409，
+    // 批准与驳回同受约束；409 带当前版本信息，客户端刷新重新确认，不得自动重试旧审批。
+    const current = latest
+      ? { deliverableId: latest.id, deliverableVersion: latest.version, deliverableHash: latest.hash }
+      : null;
+    if (!latest) {
+      throw httpError(409, '不能审批：任务没有任何交付物，先提交交付物（成果+证据）再审批。',
+        { currentDeliverable: null });
+    }
+    if (input.deliverableVersion === undefined || input.deliverableVersion === null
+        || !input.deliverableHash) {
+      throw httpError(400,
+        '审批必须提交实际查看的交付物版本 deliverableVersion 与哈希 deliverableHash，缺失拒绝。',
+        { currentDeliverable: current });
+    }
+    if (Number(input.deliverableVersion) !== latest.version
+        || String(input.deliverableHash) !== latest.hash) {
       throw httpError(409,
-        `审批版本已过期：你审的是 v${input.deliverableVersion}，最新交付物是 v${latest.version}，请对新版本重新审批。`);
+        `交付物已更新：你看的是 v${input.deliverableVersion}，最新交付物是 v${latest.version}，请刷新后重新确认再审批。`,
+        { currentDeliverable: current });
     }
     const record = {
       by: actor || '老板', verdict, note: String(input.note || '').slice(0, 2000),
@@ -378,9 +395,10 @@ const LEGACY_PRIORITY_MAP = {
   '低': 'low', '普通': 'normal', '中': 'normal', '高': 'high', '紧急': 'urgent',
 };
 
-function httpError(code, message) {
+function httpError(code, message, extra) {
   const err = new Error(message);
   err.statusCode = code;
+  if (extra) err.extra = extra;
   return err;
 }
 

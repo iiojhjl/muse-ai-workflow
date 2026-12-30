@@ -198,7 +198,11 @@
         ...(opts.headers || {}) } });
     const data = await res.json().catch(() => ({}));
     if (res.status === 401 && !retried && askToken()) return api(path, opts, true);
-    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    if (!res.ok) {
+      const err = new Error(data.error || ('HTTP ' + res.status));
+      err.status = res.status; err.data = data;
+      throw err;
+    }
     return data;
   }
   function colOf(t) { return t.status === 'cancelled' ? 'failed' : t.status; }
@@ -245,15 +249,22 @@
         (t.status === 'blocked' && t.blockedReason ? '（' + escB(t.blockedReason) + '）' : '');
     }).join('<br>') : '● 暂无进行中任务，员工空闲';
   }
+  // 打开审批详情时记录用户实际查看的交付物版本+哈希（v0.4.4），
+  // 批准/驳回时一并提交；服务端发现版本已变返回 409，刷新重新确认，不自动重试。
+  let viewedDeliverable = null;
   function showDetail(t) {
     const el = document.getElementById('taskDetail');
     el.style.display = 'block';
+    const latest = t.deliverables[t.deliverables.length - 1];
+    viewedDeliverable = latest
+      ? { taskId: t.id, version: latest.version, hash: latest.hash } : null;
     el.innerHTML = '<b>' + escB(t.title) + '</b>（' + escB(STATUS_LABEL[t.status]) + '）<br>' +
       (t.goal ? '目标：' + escB(t.goal) + '<br>' : '') +
       '负责人：' + escB(t.assignee || '未指派') + ' · 轮次 ' + t.roundsUsed + '/' + t.budget.maxRounds +
       ' · 重试 ' + t.retriesUsed + '/' + t.budget.maxRetries + '<br>' +
       (t.deliverables.length ? '交付物：<br>' + t.deliverables.map((d) =>
-        '— ' + escB(d.by) + (d.demo ? '（演示模式）' : '') + '：' + escB(d.summary.slice(0, 300)) +
+        '— v' + d.version + ' · 哈希 ' + escB(String(d.hash || '').slice(0, 12)) + '… · ' +
+        escB(d.by) + (d.demo ? '（演示模式）' : '') + '：' + escB(d.summary.slice(0, 300)) +
         '<br>　自述证据：' + escB(d.claimedEvidence || d.evidence) +
         '<br>　程序验证：' + escB(d.programEvidence || '未经程序验证') +
         (d.toolRecords && d.toolRecords.length ? '<br>　工具记录：' + d.toolRecords.map((r) =>
@@ -262,7 +273,14 @@
       (t.approvals.length ? '审批/审核记录：<br>' + t.approvals.map((a) =>
         '— ' + escB(a.by) + ' ' + escB(a.kind === 'cross-review' ? '交叉审核' : a.verdict) +
         (a.note ? '：' + escB(a.note.slice(0, 300)) : '')).join('<br>') + '<br>' : '') +
-      '日志：<br>' + t.logs.slice(-8).map((l) => '— ' + escB(l.by) + ' ' + escB(l.text)).join('<br>');
+      '日志：<br>' + t.logs.slice(-8).map((l) => '— ' + escB(l.by) + ' ' + escB(l.text)).join('<br>') +
+      (t.status === 'review' && viewedDeliverable
+        ? '<br><button data-act="approveConfirm:' + t.id + '">✅ 审批通过（v' +
+          viewedDeliverable.version + '）</button>' +
+          '<button data-act="rejectConfirm:' + t.id + '">↩️ 驳回（v' +
+          viewedDeliverable.version + '）</button>'
+        : '');
+    el.querySelectorAll('[data-act]').forEach((b) => b.onclick = () => taskAction(b.dataset.act));
     boardPanel.classList.remove('hidden');
   }
   window.__showTaskDetail = (id) => { const t = tasks.find((x) => x.id === id); if (t) showDetail(t); };
@@ -278,10 +296,27 @@
         await api('/api/tasks/' + id + '/deliver', { method: 'POST',
           body: JSON.stringify({ summary, evidence }) });
       }
-      if (act === 'approve') await api('/api/tasks/' + id + '/approve', { method: 'POST', body: '{}' });
-      if (act === 'reject') {
-        const note = prompt('驳回意见') || '';
-        await api('/api/tasks/' + id + '/reject', { method: 'POST', body: JSON.stringify({ note }) });
+      // 卡片上的审批先打开详情：提交的必须是用户实际查看的版本+哈希（v0.4.4）
+      if (act === 'approve' || act === 'reject') return showDetail(t);
+      if (act === 'approveConfirm' || act === 'rejectConfirm') {
+        if (!viewedDeliverable || viewedDeliverable.taskId !== id) return showDetail(t);
+        const note = act === 'rejectConfirm' ? (prompt('驳回意见') || '') : '';
+        try {
+          await api('/api/tasks/' + id + (act === 'approveConfirm' ? '/approve' : '/reject'),
+            { method: 'POST', body: JSON.stringify({ note,
+              deliverableVersion: viewedDeliverable.version,
+              deliverableHash: viewedDeliverable.hash }) });
+        } catch (err) {
+          if (err.status === 409) {
+            // 版本冲突：不自动重试旧审批，刷新详情显示新版本，请重新确认
+            alert('交付物已更新，请刷新重新确认。');
+            await refreshTasks();
+            const fresh = tasks.find((x) => x.id === id);
+            if (fresh) showDetail(fresh);
+            return;
+          }
+          throw err;
+        }
       }
       if (act === 'block') {
         const reason = prompt('阻塞原因'); if (!reason) return;

@@ -104,10 +104,10 @@ async function req(port, method, p, body, token, headers = {}) {
     check('普通 transition 直达 done 被拒（防绕审批）',
       r.status === 409 && r.data.error.includes('绕过审批'), `got ${r.status} ${r.data.error}`);
     r = await req(chatPort, 'POST', `/api/tasks/${readId}/approve`,
-      { deliverableVersion: 99 }, TOKEN);
-    check('审批旧/错版本被拒', r.status === 409 && r.data.error.includes('重新审批'));
+      { deliverableVersion: 99, deliverableHash: 'deadbeef' }, TOKEN);
+    check('审批旧/错版本被拒', r.status === 409 && r.data.error.includes('刷新'));
     r = await req(chatPort, 'POST', `/api/tasks/${readId}/approve`,
-      { deliverableVersion: 1, note: '看过 v1' }, TOKEN);
+      { deliverableVersion: 1, deliverableHash: d.hash, note: '看过 v1' }, TOKEN);
     const appr = r.data.task.approvals.at(-1);
     check('审批记录绑定版本/哈希/审批人/时间/意见',
       r.status === 200 && appr.deliverableVersion === 1 && appr.deliverableHash === d.hash
@@ -118,7 +118,10 @@ async function req(port, method, p, body, token, headers = {}) {
     await req(chatPort, 'POST', `/api/tasks/${verId}/transition`, { to: 'doing' }, TOKEN);
     await req(chatPort, 'POST', `/api/tasks/${verId}/deliver`,
       { summary: 'v1 成果', evidence: 'e1' }, TOKEN);
-    await req(chatPort, 'POST', `/api/tasks/${verId}/reject`, { note: '重做' }, TOKEN);
+    r = await req(chatPort, 'GET', `/api/tasks/${verId}`, null, TOKEN);
+    const vd = r.data.task.deliverables.at(-1);
+    await req(chatPort, 'POST', `/api/tasks/${verId}/reject`,
+      { note: '重做', deliverableVersion: vd.version, deliverableHash: vd.hash }, TOKEN);
     r = await req(chatPort, 'POST', `/api/tasks/${verId}/deliver`,
       { summary: 'v2 成果', evidence: 'e2' }, TOKEN);
     check('交付物更新版本递增、旧审批标失效',
